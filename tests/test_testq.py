@@ -1673,6 +1673,16 @@ class Turns(Card):
         self.end(fits, long)
         self.assertEqual(len(self.q.leases), 1)
 
+    def test_a_window_long_past_its_estimate_is_not_about_to_end(self):
+        """A 48 s job that has run for ten minutes: short windows go on
+        beside it while the card empties."""
+        late = self.shared("s1", eta=48, idle_ok=True)
+        self.run_for(600)
+        self.whole("w1", eta=40)
+        self.assertTrue(self.running(self.shared("s2", eta=60)))
+        self.assertFalse(self.running(self.shared("s3", eta=2000)))
+        self.assertTrue(self.running(late))
+
     def test_a_measurement_stuck_on_a_mutex_shuts_nobody_out(self):
         holder = self.ask("h", gpu=0, mutexes=["m"])
         self.whole("w1", mutexes=["m"])
@@ -2051,6 +2061,20 @@ class Duplicates(Box):
         self.assertEqual(again["id"], first["id"])
         self.assertFalse(again.get("duplicate"))
         self.assertEqual(len(self.q.queue), 1)
+
+    def test_other_flags_are_another_job(self):
+        self.job(winpid=1, gpu=1, eta_s=60)
+        first = self.job(script="b.gd", winpid=100, dedupe=1, cmdline="b.gd --only=x")
+        other = self.job(script="b.gd", winpid=101, dedupe=1, cmdline="b.gd --only=y")
+        again = self.job(script="b.gd", winpid=102, dedupe=1, cmdline="b.gd --only=x")
+        self.assertNotIn("duplicate", other)
+        self.assertTrue(again["duplicate"])
+        self.assertEqual(again["id"], first["id"])
+
+    def test_a_client_that_does_not_say_its_flags_is_compared_without(self):
+        self.job(winpid=1, gpu=1, eta_s=60)
+        self.job(script="b.gd", winpid=100, dedupe=1, cmdline="b.gd --only=x")
+        self.assertTrue(self.job(script="b.gd", winpid=101, dedupe=1)["duplicate"])
 
     def test_a_different_arg_or_worktree_is_a_different_job(self):
         self.job(script="hog.sh", winpid=100, tree=WT_A)

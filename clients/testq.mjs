@@ -52,8 +52,8 @@
  * was already orphaned when it began, or run with TESTQ_DETACHED=1, is left
  * alone.
  *
- * A job identical to one this worktree already has queued (same script and
- * arg) is not queued twice: acquire() warns, naming the ticket that holds the
+ * A job identical to one this worktree already has queued (same script, arg and
+ * command line) is not queued twice: acquire() warns, naming the ticket that holds the
  * place, and exits 6.
  *
  * Environment: TESTQ=on|off|require, TESTQ_PORT, TESTQ_AUTOSTART=0|1, TESTQ_HOME,
@@ -415,6 +415,7 @@ export async function acquire(job, requeues = 0) {
       tree_path: tree.path,
       script: job.script,
       arg: job.arg || '',
+      cmdline: process.argv.slice(2).join(' '),
       slots: job.slots ?? 1,
       slots_min: job.slotsMin ?? 0,
       gpu: job.gpu ?? 0,
