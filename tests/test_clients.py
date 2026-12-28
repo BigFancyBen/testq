@@ -27,22 +27,26 @@ def posix(path):
 
 
 class StandIn(object):
-    """A daemon that queues everything for ever, or says `duplicate`."""
+    """A daemon that queues everything for ever, or says `duplicate`, or with
+    `solo` grants at once and answers /solo with each (status, reply) in turn."""
 
-    def __init__(self, duplicate=False, wait_s=0.2):
+    def __init__(self, duplicate=False, wait_s=0.2, solo=None):
         outer = self
         self.duplicate = duplicate
         self.wait_s = wait_s
         self.cancels = []
         self.acquires = []
+        self.solo = list(solo or [])
+        self.solos = []
+        self.releases = []
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
 
-            def send(self, payload):
+            def send(self, payload, status=200):
                 data = json.dumps(payload).encode("utf-8")
-                self.send_response(200)
+                self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -61,12 +65,25 @@ class StandIn(object):
                         return self.send({"duplicate": 1, "granted": 0, "existing": "J9",
                                           "position": 2, "start_in_s": 60,
                                           "start_in_floor": 0})
+                    if solo is not None:
+                        return self.send({"ticket": "J1", "granted": True, "slots": 1})
                     return self.send({"ticket": "J1", "granted": False, "position": 1,
                                       "blocked_on": "waiting for slots"})
                 if path == "wait":
                     time.sleep(outer.wait_s)
                     return self.send({"granted": False, "position": 1,
                                       "blocked_on": "waiting for slots"})
+                if path == "solo":
+                    outer.solos.append(body)
+                    if body.get("done"):
+                        return self.send({"solo": 0})
+                    status, payload = outer.solo.pop(0)
+                    if payload.get("solo") == 0:
+                        time.sleep(outer.wait_s)
+                    return self.send(payload, status)
+                if path == "release":
+                    outer.releases.append(body)
+                    return self.send({"released": True})
                 if path == "cancel":
                     outer.cancels.append(body)
                     return self.send({"cancelled": "removed a queued job"})
@@ -181,6 +198,51 @@ class BashClient(ClientCase):
         self.assertFalse(os.path.exists(os.path.join(self.dir, "ran")))
 
 
+    MEASURE = (
+        '. "%(clients)s/testq.sh"\n'
+        "trap 'testq_release $?' EXIT\n"
+        'testq_acquire --arg perf --gpu 3 --solo\n'
+        'testq_solo_bridge\n'
+        'for n in 1 2; do\n'
+        '  touch "$TESTQ_SOLO_DIR/want-$n"\n'
+        '  for i in $(seq 100); do [ -e "$TESTQ_SOLO_DIR/go-$n" ] && break; sleep 0.1; done\n'
+        '  echo "go $(cat "$TESTQ_SOLO_DIR/go-$n")"\n'
+        '  touch "$TESTQ_SOLO_DIR/done-$n"\n'
+        'done\n'
+        'echo "asked $(testq_solo_asked)"\n'
+        'sleep 1\n')
+
+    def measure(self, daemon, **more):
+        path = os.path.join(self.dir, "run_perf.sh")
+        with open(path, "w", newline="\n") as fh:
+            fh.write(self.MEASURE % {"clients": posix(CLIENTS)})
+        return subprocess.run(["bash", posix(path)], env=self.env(daemon, **more),
+                              capture_output=True, text=True, timeout=50)
+
+    def test_an_engine_measures_twice_and_gives_the_card_back_each_time(self):
+        daemon = self.stand_in(solo=[(200, {"solo": 0}), (200, {"solo": 1}), (200, {"solo": 1})])
+        proc = self.measure(daemon)
+        self.assertEqual(proc.stdout.split("\n")[:3], ["go 1", "go 1", "asked 2"], proc.stderr)
+        self.assertEqual([bool(s.get("done")) for s in daemon.solos],
+                         [False, False, True, False, True])
+        self.assertEqual(daemon.acquires[0]["solo"], 1)
+        self.assertEqual(daemon.acquires[0]["gpu"], 3)
+        self.assertEqual(len(daemon.releases), 1)
+
+    def test_a_daemon_older_than_the_step_booked_the_whole_card(self):
+        old = (404, {"error": "no such path"})
+        proc = self.measure(self.stand_in(solo=[old, old]))
+        self.assertEqual(proc.stdout.split("\n")[:2], ["go 1", "go 1"], proc.stderr)
+
+    def test_an_engine_is_told_when_nobody_could_arrange_it(self):
+        lost = (404, {"error": "no such lease"})
+        proc = self.measure(self.stand_in(solo=[lost, lost]))
+        self.assertEqual(proc.stdout.split("\n")[:2], ["go 0", "go 0"], proc.stderr)
+        self.assertIn("WITHOUT the card", proc.stderr)
+        proc = self.measure(self.stand_in(), TESTQ="off")
+        self.assertEqual(proc.stdout.split("\n")[:2], ["go 0", "go 0"], proc.stderr)
+
+
 @unittest.skipUnless(shutil.which("node"), "needs node")
 class NodeClient(ClientCase):
     HARNESS = (
@@ -236,6 +298,68 @@ class NodeClient(ClientCase):
         self.assertIn("=== RESULT: FAIL (exit 6) -- duplicate of J9 queued from this tree ===", proc.stdout)
         self.assertEqual(daemon.acquires[0].get("dedupe"), 1)
         self.assertFalse(os.path.exists(os.path.join(self.dir, "ran")))
+
+    # The harness, and an engine that measures as many times as it is told to.
+    MEASURE = (
+        "import { acquire, soloBridge } from 'file:///%(clients)s/testq.mjs';\n"
+        "import { spawn } from 'node:child_process';\n"
+        "import { existsSync, readFileSync, writeFileSync } from 'node:fs';\n"
+        "const dir = process.env.TESTQ_SOLO_DIR;\n"
+        "if (dir) {\n"
+        "  for (let n = 1; n <= %(times)d; n += 1) {\n"
+        "    writeFileSync(`${dir}/want-${n}`, '');\n"
+        "    while (!existsSync(`${dir}/go-${n}`)) await new Promise((r) => setTimeout(r, 20));\n"
+        "    console.log('go ' + readFileSync(`${dir}/go-${n}`, 'utf8'));\n"
+        "    writeFileSync(`${dir}/done-${n}`, '');\n"
+        "  }\n"
+        "  await new Promise((r) => setTimeout(r, 500));\n"
+        "} else {\n"
+        "  const slot = await acquire({ script: 'perf.mjs', gpu: 99, solo: true, maxSeconds: %(max)s });\n"
+        "  const card = soloBridge(slot);\n"
+        "  const engine = spawn('node', [process.argv[1]],\n"
+        "    { stdio: 'inherit', env: { ...process.env, ...card.env } });\n"
+        "  await new Promise((r) => engine.on('close', r));\n"
+        "  console.log('asked ' + card.asked());\n"
+        "  await slot.release(0);\n"
+        "}\n")
+
+    def measure(self, daemon, times=2, max_s=60, **more):
+        path = os.path.join(self.dir, "perf.mjs")
+        with open(path, "w") as fh:
+            fh.write(self.MEASURE % {"clients": posix(CLIENTS), "times": times, "max": max_s})
+        return subprocess.run(["node", path], env=self.env(daemon, **more),
+                              capture_output=True, text=True, timeout=50)
+
+    def test_an_engine_measures_twice_and_gives_the_card_back_each_time(self):
+        daemon = self.stand_in(solo=[(200, {"solo": 0}), (200, {"solo": 1}), (200, {"solo": 1})])
+        proc = self.measure(daemon)
+        self.assertEqual(proc.stdout.split("\n")[:3], ["go 1", "go 1", "asked 2"], proc.stderr)
+        self.assertEqual([bool(s.get("done")) for s in daemon.solos],
+                         [False, False, True, False, True])
+        self.assertEqual((daemon.acquires[0]["gpu"], daemon.acquires[0]["solo"]), (99, 1))
+        self.assertEqual(len(daemon.releases), 1)
+
+    def test_an_engine_that_never_asked_is_seen(self):
+        proc = self.measure(self.stand_in(solo=[]), times=0)
+        self.assertIn("asked 0", proc.stdout, proc.stderr)
+
+    def test_a_daemon_older_than_the_step_booked_the_whole_card(self):
+        proc = self.measure(self.stand_in(solo=[(404, {"error": "no such path"})]), times=1)
+        self.assertIn("go 1", proc.stdout, proc.stderr)
+
+    def test_an_engine_is_told_when_nobody_could_arrange_it(self):
+        proc = self.measure(self.stand_in(solo=[(404, {"error": "no such lease"})]), times=1)
+        self.assertIn("go 0", proc.stdout, proc.stderr)
+        self.assertIn("WITHOUT the card", proc.stderr)
+        proc = self.measure(self.stand_in(), times=1, TESTQ="off")
+        self.assertIn("go 0", proc.stdout, proc.stderr)
+
+    def test_waiting_for_the_card_is_not_charged_to_the_deadline(self):
+        """Five seconds of polls under a four-second deadline."""
+        daemon = self.stand_in(solo=[(200, {"solo": 0})] * 5 + [(200, {"solo": 1})], wait_s=1.0)
+        proc = self.measure(daemon, times=1, max_s=4)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("go 1", proc.stdout)
 
     def test_a_run_started_detached_stays_in_the_queue(self):
         daemon = self.stand_in()

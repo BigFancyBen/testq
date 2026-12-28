@@ -7,9 +7,11 @@
 # and the work goes ahead unqueued. Copy it in; if you change it, change it
 # here first.
 #
-# Client version 2 (2026-10-21): testq_progress and --stall. A project still
-# carrying version 1 queues exactly as before and has no progress on the page;
-# re-vendor to get it. The version is sent as `client` with every acquire.
+# Client version 3 (2026-12-27): --solo, testq_solo and testq_solo_bridge, for a
+# measurement that loads on a shared place and has the card to itself only while
+# it measures. Version 2 (2026-10-21): testq_progress and --stall. A project on
+# an older one queues exactly as before. The version is sent as `client` with
+# every acquire.
 #
 # Usage, from a run script that launches Godot:
 #
@@ -30,7 +32,7 @@
 #     testq_acquire --arg X [--cpu N] [--min-cpu M] [--gpu N] [--engines N]
 #                   [--exclusive] [--mutex KEY]... [--size N] [--max SECONDS]
 #                   [--idle-ok] [--stall SECONDS] [--project NAME]
-#                   [--script NAME]
+#                   [--script NAME] [--solo]
 #
 #   --cpu       slots to book (default 1). More than the box means all of it.
 #   --min-cpu   a FLEXIBLE job: --cpu is what it wants, --min-cpu what it can
@@ -40,6 +42,9 @@
 #               launch that many.
 #   --gpu       1 if it opens a window (three fit at once); "$(testq_box_gpus)"
 #               for the card to itself -- a frame time you mean to quote.
+#   --solo      with the whole card booked in --gpu: this job will ask for the
+#               card with testq_solo once it has loaded, and may load beside
+#               other windows until then.
 #   --engines   engines alive at once, which is not always the slots booked:
 #               the daemon needs it to tell its own engines from strangers'.
 #   --exclusive the box to itself, for a measurement between live processes.
@@ -65,6 +70,17 @@
 #                       should assert only at 1, and must treat 0 -- nobody
 #                       knows -- as "assert anyway".
 #   testq_box_slots, testq_box_gpus   the size of the box, asked of the daemon.
+#   testq_solo          after --solo: wait for the card to itself. Whatever
+#                       draws must have loaded and STOPPED drawing first, and
+#                       stay stopped until this returns. 0 once alone, 1 when
+#                       nobody could arrange it.
+#   testq_solo_done     measured: others may draw again.
+#   testq_solo_bridge   let the engine do both itself: exports TESTQ_SOLO_DIR,
+#                       where it writes `want-1`, waits for `go-1` (`1` alone,
+#                       `0` not), and writes `done-1`; then 2, 3... `alive`
+#                       is touched while anybody is there to answer.
+#                       $(testq_solo_asked) is how often it asked, and a
+#                       measurement that never did should be failed.
 #   testq_progress DONE [TOTAL] [UNIT]  how far through its work the run is.
 #                       The page shows "2,310 / 3,104 rows" and drives its bar
 #                       off it, and from the first report the run is judged
@@ -106,9 +122,10 @@ TESTQ_PORT="${TESTQ_PORT:-43117}"
 TESTQ_AUTOSTART="${TESTQ_AUTOSTART:-1}"
 TESTQ_URL="http://127.0.0.1:$TESTQ_PORT"
 TESTQ_PROTO=1
-TESTQ_CLIENT=2
+TESTQ_CLIENT=3
 _TESTQ_LEASE=""
 _TESTQ_PROGRESS_AT=0
+_TESTQ_BRIDGE=""
 export TESTQ_BOX_ENGINES="${TESTQ_BOX_ENGINES:-0}"
 
 # The path as GODOT writes it -- C:/Users/..., forward slashes -- because that
@@ -312,7 +329,7 @@ testq_acquire() {
   # Kept whole for asking again: a daemon that has been restarted has
   # forgotten the ticket, and the answer to that is the same request.
   local -a asked=("$@")
-  local arg="" cpu=1 min_cpu=0 gpu=0 engines=1 exclusive=false mutexes=""
+  local arg="" cpu=1 min_cpu=0 gpu=0 solo=0 engines=1 exclusive=false mutexes=""
   local size=null max_s=null stall_s=null idle_ok=false project="" script=""
   export TESTQ_SLOTS=""
   while [ $# -gt 0 ]; do
@@ -321,6 +338,7 @@ testq_acquire() {
       --cpu)       cpu="$2"; shift 2 ;;
       --min-cpu)   min_cpu="$2"; shift 2 ;;
       --gpu)       gpu="$2"; shift 2 ;;
+      --solo)      solo=1; shift ;;
       --engines)   engines="$2"; shift 2 ;;
       --exclusive) exclusive=true; shift ;;
       --mutex)     mutexes="$mutexes${mutexes:+,}\"$(_testq_json "$2")\""; shift 2 ;;
@@ -362,7 +380,7 @@ testq_acquire() {
   body="{\"proto\":$TESTQ_PROTO,\"project\":\"$(_testq_json "$project")\""
   body="$body,\"tree_id\":\"$(_testq_tree_id "$tree")\",\"tree_path\":\"$(_testq_json "$tree")\""
   body="$body,\"script\":\"$(_testq_json "$script")\",\"arg\":\"$(_testq_json "$arg")\""
-  body="$body,\"slots\":$cpu,\"slots_min\":$min_cpu,\"gpu\":$gpu,\"engines\":$engines"
+  body="$body,\"slots\":$cpu,\"slots_min\":$min_cpu,\"gpu\":$gpu,\"solo\":$solo,\"engines\":$engines"
   body="$body,\"exclusive\":$exclusive,\"mutexes\":[$mutexes],\"size\":$size"
   body="$body,\"max_s\":$max_s,\"stall_s\":$stall_s,\"idle_ok\":$idle_ok,\"dedupe\":1"
   body="$body,\"client\":$TESTQ_CLIENT,\"winpid\":$(_testq_winpid)}"
@@ -480,9 +498,84 @@ testq_release() {
     kill "$_TESTQ_WATCH" 2>/dev/null
     _TESTQ_WATCH=""
   fi
+  if [ -n "$_TESTQ_BRIDGE" ]; then
+    kill "$_TESTQ_BRIDGE" 2>/dev/null
+    _TESTQ_BRIDGE=""
+    rm -rf "$TESTQ_SOLO_DIR"
+  fi
   [ -n "$_TESTQ_LEASE" ] || return 0
   _testq_post release "{\"lease\":\"$_TESTQ_LEASE\",\"exit_code\":${code:-0}}" 5 >/dev/null
   _TESTQ_LEASE=""
+}
+
+# The card to itself, for a job that booked it with --solo: see the header.
+testq_solo() {
+  [ -n "$_TESTQ_LEASE" ] || return 1
+  local resp misses=0 said=""
+  while :; do
+    # Not _testq_post: its -f throws away the body of a 404, and that is what
+    # tells a daemon without this step from one that has lost the job.
+    resp="$(curl -sS --max-time 40 -X POST "$TESTQ_URL/solo" \
+      -H 'Content-Type: application/json' -d "{\"lease\":\"$_TESTQ_LEASE\"}" 2>/dev/null)"
+    if _testq_is "$resp" solo; then
+      [ -n "$said" ] && echo "[testq] the card is ours -- measuring" >&2
+      return 0
+    fi
+    case "$resp" in
+      *'"no such path"'*) return 0 ;;   # older than this: it booked the whole card
+      *'"error"'*)
+        echo "!!! testq no longer knows this job -- measuring WITHOUT the card to itself" >&2
+        return 1 ;;
+      *'"solo"'*) misses=0 ;;
+      *)
+        misses=$((misses + 1))
+        if [ "$misses" -ge 5 ]; then
+          echo "!!! testq stopped answering -- measuring WITHOUT the card to itself" >&2
+          return 1
+        fi
+        sleep 2; continue ;;
+    esac
+    [ -n "$said" ] || echo "[testq] loaded -- waiting for the card to itself" >&2
+    said=1
+  done
+}
+
+testq_solo_done() {
+  [ -n "$_TESTQ_LEASE" ] || return 0
+  _testq_post solo "{\"lease\":\"$_TESTQ_LEASE\",\"done\":1}" 5 >/dev/null
+}
+
+# Works without a daemon too: the engine is then told `0`, not left waiting.
+testq_solo_bridge() {
+  local dir me="$$"
+  dir="$(mktemp -d)"
+  (
+    turn=1
+    while kill -0 "$me" 2>/dev/null; do
+      echo 1 > "$dir/alive" 2>/dev/null || exit 0
+      if [ ! -e "$dir/go-$turn" ] && [ -e "$dir/want-$turn" ]; then
+        ( while sleep 5 && echo 1 > "$dir/alive"; do :; done ) 2>/dev/null &
+        beat=$!
+        if testq_solo; then echo 1 > "$dir/go.tmp"; else echo 0 > "$dir/go.tmp"; fi
+        kill "$beat" 2>/dev/null
+        mv "$dir/go.tmp" "$dir/go-$turn"
+      fi
+      if [ -e "$dir/go-$turn" ] && [ -e "$dir/done-$turn" ]; then
+        testq_solo_done
+        turn=$((turn + 1))
+        continue
+      fi
+      sleep 0.2
+    done
+  ) </dev/null &
+  _TESTQ_BRIDGE=$!
+  export TESTQ_SOLO_DIR="$(_testq_native "$dir")"
+}
+
+testq_solo_asked() {
+  local n=0
+  while [ -e "$TESTQ_SOLO_DIR/want-$((n + 1))" ]; do n=$((n + 1)); done
+  printf '%s' "$n"
 }
 
 # testq_progress DONE [TOTAL] [UNIT] -- see the header. Rate-limited here so a

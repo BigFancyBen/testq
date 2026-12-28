@@ -8,9 +8,10 @@
  * turns into a warning and the work goes ahead unqueued. Copy it in; if you
  * change it, change it here first.
  *
- * Client version 2 (2026-10-21): `slot.progress()` and `stallSeconds`. A
- * project still carrying version 1 queues exactly as before and has no
- * progress on the page; re-vendor to get it.
+ * Client version 3 (2026-12-27): `solo`, `slot.solo()` and `soloBridge()`, for a
+ * measurement that loads on a shared place and has the card to itself only
+ * while it measures. Version 2 (2026-10-21): `slot.progress()` and
+ * `stallSeconds`. A project on an older one queues exactly as before.
  *
  * Usage:
  *
@@ -26,6 +27,16 @@
  * convenient -- `slot.progress(done, total, 'scenarios')` -- and the page shows
  * the count, and the daemon judges it hung by the count standing still rather
  * than by its cpu. Once a job reports, it should keep reporting.
+ *
+ * A job that needs the card to itself, but not while it loads, says `solo` next
+ * to booking all of it, and asks again when it is ready to measure:
+ *
+ *   const slot = await acquire({ script: 'perf.mjs', gpu: 99, solo: true, ... });
+ *   const card = soloBridge(slot);
+ *   spawn(GODOT, args, { env: { ...process.env, ...card.env } });
+ *
+ * and the engine signals through the files in TESTQ_SOLO_DIR (see soloBridge).
+ * It must stop drawing before it asks and until it is answered.
  *
  * Give every job a `maxSeconds`. The bash harnesses wrap each engine in
  * `timeout`; nothing does that for a Node one, and an engine that finishes its
@@ -51,11 +62,12 @@
 
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 
 const PROTO = 1;
-const CLIENT = 2;
+const CLIENT = 3;
 // The most often a progress report goes over the wire. A caller may report on
 // every unit of work; the rest are dropped here, except the last one.
 const PROGRESS_EVERY_MS = 10000;
@@ -65,7 +77,17 @@ const MODE = process.env.TESTQ || 'on';
 const AUTOSTART = process.env.TESTQ_AUTOSTART !== '0';
 
 /** A no-op slot, so callers never have to branch on whether queueing happened. */
-const UNQUEUED = { queued: false, boxEngines: 0, slots: 0, release() {}, progress() {} };
+const UNQUEUED = {
+  queued: false,
+  boxEngines: 0,
+  slots: 0,
+  release() {},
+  progress() {},
+  async solo() {
+    return false;
+  },
+  async soloDone() {},
+};
 
 // How many times a job asks again after the daemon loses it before it stops
 // asking and runs. See the wait loop in acquire.
@@ -156,17 +178,30 @@ function withDeadline(slot, job) {
   const limit = Number(job.maxSeconds) || 0;
   if (limit <= 0) return slot;
   const release = slot.release.bind(slot);
-  const timer = setTimeout(async () => {
-    warn(
-      `${job.script} ${job.arg || ''} is still running after ${span(limit)}, ` +
-        'its maxSeconds — killing it and giving the slot back (exit 124)',
-    );
-    await release(124);
-    killOwnTree(124);
-  }, limit * 1000);
-  // Not a reason to stay alive: a harness that has finished should exit.
-  timer.unref();
+  let left = limit * 1000;
+  let since = 0;
+  let timer = null;
+  const arm = () => {
+    since = Date.now();
+    timer = setTimeout(async () => {
+      warn(
+        `${job.script} ${job.arg || ''} is still running after ${span(limit)}, ` +
+          'its maxSeconds — killing it and giving the slot back (exit 124)',
+      );
+      await release(124);
+      killOwnTree(124);
+    }, left);
+    // Not a reason to stay alive: a harness that has finished should exit.
+    timer.unref();
+  };
+  arm();
   return Object.assign(slot, {
+    /** Waiting for the card is queueing, and time spent queued is free. */
+    stopClock() {
+      clearTimeout(timer);
+      left = Math.max(0, left - (Date.now() - since));
+    },
+    startClock: arm,
     async release(exitCode) {
       clearTimeout(timer);
       return release(exitCode);
@@ -205,6 +240,68 @@ async function post(path, body, timeoutMs = 30000) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * Let an engine this job starts ask for the card itself. Spawn it with `env`
+ * added to its environment, and it signals through files in TESTQ_SOLO_DIR,
+ * numbered from 1 for each time it measures:
+ *
+ *   want-1   the engine: loaded, and drawing nothing until it is answered
+ *   go-1     the answer: `1` the card is yours, `0` nobody could give it to you
+ *   done-1   the engine: measured, others may draw again
+ *
+ * Files and not a line on stdout, because Godot's stdout reaches a pipe in
+ * blocks: a line can sit in the engine for minutes. `alive` is touched every
+ * few seconds, so an engine whose harness was killed can stop waiting.
+ *
+ * `asked()` is how often it asked. A measurement that never did was made
+ * beside other windows, and its harness should fail it.
+ */
+export function soloBridge(slot) {
+  const dir = mkdtempSync(join(tmpdir(), 'testq-solo-'));
+  const put = (name, text) => {
+    writeFileSync(join(dir, `${name}.tmp`), text);
+    renameSync(join(dir, `${name}.tmp`), join(dir, name));
+  };
+  let turn = 1;
+  let asked = 0;
+  let busy = false;
+  let beat = 0;
+  const timer = setInterval(async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      if (Date.now() - beat > 5000) {
+        beat = Date.now();
+        put('alive', String(beat));
+      }
+      if (asked < turn && existsSync(join(dir, `want-${turn}`))) {
+        asked = turn;
+        const keepalive = setInterval(() => put('alive', String(Date.now())), 5000);
+        const alone = await slot.solo().finally(() => clearInterval(keepalive));
+        put(`go-${turn}`, alone ? '1' : '0');
+      }
+      if (asked === turn && existsSync(join(dir, `done-${turn}`))) {
+        await slot.soloDone();
+        turn += 1;
+      }
+    } catch (error) {
+      if (existsSync(dir)) warn(`the solo bridge: ${error.message}`);
+    } finally {
+      busy = false;
+    }
+  }, 100);
+  const stop = () => {
+    clearInterval(timer);
+    rmSync(dir, { recursive: true, force: true });
+  };
+  const release = slot.release.bind(slot);
+  slot.release = async (exitCode) => {
+    stop();
+    return release(exitCode);
+  };
+  return { env: { TESTQ_SOLO_DIR: dir }, asked: () => asked, stop };
 }
 
 async function up() {
@@ -277,6 +374,9 @@ async function startDaemon() {
  * @param {number} [job.gpu]     1 if it opens a window
  *   (three fit at once); the `capacity.gpu` in /state, or anything above it, for
  *   the card to itself — a frame time you mean to quote
+ * @param {boolean} [job.solo]   with the whole card booked in `gpu`: this job
+ *   will ask for the card with `slot.solo()` once it has loaded, and may load
+ *   beside other windows until then. A daemon too old to know books it whole.
  * @param {number} [job.engines] engines alive at once
  * @param {boolean} [job.exclusive] wants a quiet box (timing measurements)
  * @param {string[]} [job.mutexes]  named exclusions, e.g. ['ports:27015']
@@ -318,6 +418,7 @@ export async function acquire(job, requeues = 0) {
       slots: job.slots ?? 1,
       slots_min: job.slotsMin ?? 0,
       gpu: job.gpu ?? 0,
+      solo: job.solo ? 1 : 0,
       engines: job.engines ?? 1,
       exclusive: Boolean(job.exclusive),
       mutexes: job.mutexes || [],
@@ -381,6 +482,50 @@ export async function acquire(job, requeues = 0) {
           if (this.released) return;
           this.released = true;
           await post('release', { lease: ticket, exit_code: exitCode ?? 0 }, 5000);
+        },
+        /**
+         * Wait for the card to itself. The caller has loaded, has STOPPED
+         * drawing, and draws nothing until this returns: that is what lets
+         * two jobs wait here without waiting for each other. True once it is
+         * alone, false when nobody could arrange it.
+         */
+        async solo() {
+          this.stopClock?.();
+          try {
+            const asked = Date.now();
+            let misses = 0;
+            for (let polls = 0; !this.released; polls += 1) {
+              const poll = await post('solo', { lease: ticket }, 40000);
+              if (poll.status === 200) {
+                misses = 0;
+                if (poll.body.solo) {
+                  if (polls) say(`the card is ours after ${span((Date.now() - asked) / 1000)}`);
+                  return true;
+                }
+                if (!polls) say('loaded — waiting for the card to itself');
+                continue;
+              }
+              if (poll.status === 404) {
+                // Older than this step: it read the booking as the whole card.
+                if (poll.body.error === 'no such path') return true;
+                warn('testq no longer knows this job — measuring WITHOUT the card to itself');
+                return false;
+              }
+              misses += 1;
+              if (misses >= 5) {
+                warn('testq stopped answering — measuring WITHOUT the card to itself');
+                return false;
+              }
+              await sleep(2000);
+            }
+            return false;
+          } finally {
+            this.startClock?.();
+          }
+        },
+        /** Measured: others may draw again. */
+        async soloDone() {
+          if (!this.released) await post('solo', { lease: ticket, done: 1 }, 5000);
         },
         progressAt: 0,
         /**

@@ -89,7 +89,7 @@ DEFAULT_PORT = 43117
 #
 # These are the defaults, sized for that box. Another machine says its own in
 # config.json (see load_capacity).
-CAPACITY = {"cpu": 8, "gpu": 3}
+CAPACITY = {"cpu": 8, "gpu": 3, "gpu_max": 5, "gpu_window_mb": 1600}
 
 # One card, three windows on it at once. It was one, and that was the queue's
 # worst line: in a week, GPU jobs ran for 17 hours and queued for 44, 34 of
@@ -100,8 +100,28 @@ CAPACITY = {"cpu": 8, "gpu": 3}
 # On 2026-10-21 GPU utilisation sat under 10% while the CPU was at
 # 80%, with windowed jobs queued behind each other and behind the CPU slots.
 # A job whose numbers need the card to itself books all of it (run_perf does); an
-# ask for more than there is means all of it. A machine whose card is smaller
+# ask for more than there is means all of it. "gpu_max" is as far as free video
+# memory may raise the three (see gpu_room). A machine whose card is smaller
 # says so in config.json.
+
+# The card takes turns between the two kinds of job that want it: windows that
+# share it, and measurements that need it to themselves. A measurement drains
+# the card first, so alternating leaves it nearly unused: on 2026-12-27, with
+# sixty jobs waiting, one engine had the card alone for 31 of 45 minutes and
+# all three places were in use for 2.5. Everything waiting had aged, which is
+# plain arrival order, and that alternates. So once one kind has the card, the
+# rest of that kind goes next, for this long; after that the queue's own order
+# decides again. See gpu_turn.
+WHOLE_TURN_SECONDS = 300.0
+SHARED_TURN_SECONDS = 120.0
+
+# Places past CAPACITY["gpu"], up to its "gpu_max", when the card has the memory
+# for them. Never a fixed bigger number: what is free depends on what else is
+# open. A window is taken to need "gpu_window_mb", one granted less than
+# GPU_SETTLE_SECONDS ago not to have allocated it yet, and GPU_RESERVE_MB is
+# left for everything else. See gpu_room.
+GPU_RESERVE_MB = 1536
+GPU_SETTLE_SECONDS = 45.0
 
 TICK_SECONDS = 5.0
 TASKLIST_CACHE_SECONDS = 5.0
@@ -427,6 +447,9 @@ def load_capacity():
     Either number may be left out. One that is not a whole number, or a `cpu`
     under one, is ignored with a line in daemon.log: a typo must not leave a
     queue that grants nothing. `gpu` may be 0, for a box with no card.
+    `gpu_max` is how many windows free video memory may raise it to, and
+    `gpu_window_mb` what one window costs. A file that says `gpu` and not
+    `gpu_max` means that number and no more.
     """
     capacity = dict(CAPACITY)
     try:
@@ -440,7 +463,7 @@ def load_capacity():
     asked = blob.get("capacity") if isinstance(blob, dict) else None
     if not isinstance(asked, dict):
         return capacity
-    for key, least in (("cpu", 1), ("gpu", 0)):
+    for key, least in (("cpu", 1), ("gpu", 0), ("gpu_max", 0), ("gpu_window_mb", 1)):
         if key not in asked:
             continue
         value = asked[key]
@@ -449,7 +472,34 @@ def load_capacity():
                              % (key, value, capacity[key]))
             continue
         capacity[key] = value
+        if key == "gpu":
+            capacity["gpu_max"] = value
     return capacity
+
+
+_NVML = []
+
+
+def free_video_memory():
+    """MB free on the first card, or None when nobody can say. Asked of the
+    driver's own library, which takes well under a millisecond."""
+    if not _NVML:
+        try:
+            lib = ctypes.WinDLL("nvml.dll")
+            card = ctypes.c_void_p()
+            if lib.nvmlInit_v2() or lib.nvmlDeviceGetHandleByIndex_v2(
+                    0, ctypes.byref(card)):
+                raise OSError("no card")
+            _NVML.extend((lib, card))
+        except Exception:
+            _NVML.extend((None, None))
+    lib, card = _NVML
+    if lib is None:
+        return None
+    memory = (ctypes.c_ulonglong * 3)()       # total, free, used
+    if lib.nvmlDeviceGetMemoryInfo(card, ctypes.byref(memory)):
+        return None
+    return memory[1] / 1048576.0
 
 
 def expand(path):
@@ -513,7 +563,8 @@ class db(object):
             # Added after the table had three thousand rows in it. The other
             # copy of this file on the box names its columns when it inserts,
             # so it neither sees this one nor minds it.
-            for column in ("size REAL", "waited_on TEXT", "load_avg REAL"):
+            for column in ("size REAL", "waited_on TEXT", "load_avg REAL",
+                           "solo_s REAL"):
                 try:
                     self.conn.execute("ALTER TABLE runs ADD COLUMN " + column)
                 except sqlite3.OperationalError:
@@ -1124,6 +1175,13 @@ class Queue(object):
         self.queue = []
         self.held_mutex = {}
         self.history = []
+        # Whose turn the card is and since when it has been: see gpu_turn.
+        # `since` is None until the first job of the turn is granted.
+        self.turn = {"kind": "", "since": None}
+        # The kind of GPU job that is not to start in this grant_pass.
+        self.shut_out = ""
+        # Windows the card takes just now, never under capacity: see gpu_room.
+        self.places = self.capacity["gpu"]
         # Ids cancelled from the UI, so a client long-polling for one is told
         # to give up rather than quietly re-queueing itself.
         self.cancelled = set()
@@ -1227,6 +1285,7 @@ class Queue(object):
             "stray_samples": self.stray_samples,
             "outside_logged": self.outside_logged,
             "was_busy": self.was_busy,
+            "turn": self.turn,
         }
 
     def adopt_state(self, blob):
@@ -1252,6 +1311,7 @@ class Queue(object):
         self.outside_logged = blob.get("outside_logged", "")
         # So that the tray is not raised again for a box that was busy already.
         self.was_busy = bool(blob.get("was_busy"))
+        self.turn = blob.get("turn") or self.turn
 
     def save_state(self):
         if self.handed_over:
@@ -1295,8 +1355,8 @@ class Queue(object):
                     "INSERT INTO runs (job_id, tree, tree_path, script, arg,"
                     " slots, gpu, exclusive, engines, exit, verdict, dur_s,"
                     " queued_s, eta_s, observed_max_procs, finished, daemon_sha,"
-                    " size, waited_on, load_avg)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    " size, waited_on, load_avg, solo_s)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (row.get("id"), row.get("tree"), row.get("tree_path", ""),
                      row.get("script"), row.get("arg"), row.get("slots", 0),
                      row.get("gpu", 0), int(bool(row.get("exclusive"))),
@@ -1304,7 +1364,7 @@ class Queue(object):
                      row.get("dur_s"), row.get("queued_s"), row.get("eta_s"),
                      row.get("observed_max_procs", 0), row.get("finished"),
                      self.sha, row.get("size"), row.get("waited_on"),
-                     row.get("load_avg")),
+                     row.get("load_avg"), row.get("solo_s")),
                 )
         except Exception as exc:
             sys.stderr.write("history write failed: %r\n" % (exc,))
@@ -1317,12 +1377,36 @@ class Queue(object):
 
     def need_of(self, job):
         if job.get("exclusive"):
-            return self.capacity["cpu"], self.capacity["gpu"]
+            return self.capacity["cpu"], self.places
+        if self.is_whole(job):
+            return int(job.get("slots", 0)), self.places
         return int(job.get("slots", 0)), int(job.get("gpu", 0))
+
+    def is_whole(self, job):
+        """Whether `job` booked every place on the card, for as long as it
+        runs. On a card with one place, one window is not that."""
+        return int(job.get("gpu") or 0) >= self.capacity["gpu"] > 1
+
+    def gpu_kind(self, job):
+        """"whole" for a job that needs the card to itself, for all of its run
+        or for part of it, "shared" for a window that does not, and "" for one
+        that is in neither line: headless, or waiting for the whole box."""
+        if job.get("exclusive") or int(job.get("gpu") or 0) <= 0:
+            return ""
+        return "whole" if job.get("solo_ok") or self.is_whole(job) else "shared"
+
+    def ran(self, lease):
+        """Seconds `lease` has run, less what it spent loaded and stopped,
+        waiting for the card to itself (see ask_solo): that is queueing."""
+        waited = float(lease.get("solo_waited") or 0.0)
+        if lease.get("solo") == "want":
+            waited += now() - lease["solo_at"]
+        return max(0.0, now() - float(lease.get("granted_at") or now()) - waited)
 
     def refresh_observed(self, force=False):
         if not force and now() - self.observed_at < TASKLIST_CACHE_SECONDS:
             return
+        self.places = self.gpu_room()
         table = process_table()
         seen = count_godot(table)
         self.observed_at = now()
@@ -1450,6 +1534,7 @@ class Queue(object):
             return []
         return [lease_id for lease_id, lease in self.leases.items()
                 if lease.get("progress_moved_at") and not lease.get("idle_ok")
+                and lease.get("solo") != "want"
                 and now() - float(lease["progress_moved_at"])
                 > self.stall_window(lease)]
 
@@ -1620,7 +1705,7 @@ class Queue(object):
             limit = STALL_UNKNOWN_SECONDS
             if eta is not None:
                 limit = max(STALL_FLOOR_SECONDS, STALL_ETA_FACTOR * eta)
-            if now() - float(lease.get("granted_at") or now()) <= limit:
+            if lease.get("solo") == "want" or self.ran(lease) <= limit:
                 continue
             last = self.stall_samples.get(lease_id)
             if last is None or now() - last["at"] >= STALL_SAMPLE_SECONDS:
@@ -1645,8 +1730,7 @@ class Queue(object):
         if not self.queue:
             return []
         return [lease_id for lease_id, lease in self.leases.items()
-                if now() - float(lease.get("granted_at") or now())
-                > self.ceiling_of(lease)]
+                if self.ran(lease) > self.ceiling_of(lease)]
 
     def stall_sample(self, lease, table):
         """Take a cpu reading of the lease's processes. True once they have sat
@@ -1750,7 +1834,7 @@ class Queue(object):
         for lease, spare, verdict, why in doomed:
             what = ("%s %s" % (lease.get("script", ""), lease.get("arg", ""))).strip()
             text = ("%s %s after %ds (estimate %s): %s with %d job(s) waiting"
-                    % (what, verdict, now() - lease["granted_at"],
+                    % (what, verdict, self.ran(lease),
                        "none" if lease.get("eta_s") is None
                        else "%ds" % lease["eta_s"], why, waiting))
             sys.stderr.write("%s %s -- killing it\n" % (lease["id"], text))
@@ -1847,32 +1931,36 @@ class Queue(object):
         """
         floor = [False]
 
-        def length(job, started=None):
+        def length(job, running=False):
             eta = job.get("eta_s")
             if eta is None:
                 floor[0] = True
                 return 0.0
-            if started is None:
+            if not running:
                 return float(eta)
-            return max(15.0, self.eta_now(job) - (now() - float(started)))
+            return max(15.0, self.eta_now(job) - self.ran(job))
+
+        def on_card(job, running=False):
+            """What `job` keeps the card from the next one for: its length, or
+            its share of it when other windows run beside it."""
+            beside = 1 if self.is_whole(job) else max(1, self.places)
+            return length(job, running) / float(beside)
 
         need_cpu, need_gpu = self.need_of(ticket)
         ahead = order[:order.index(ticket)] if ticket in order else []
         if ticket.get("exclusive"):
-            wait = max([length(l, l.get("granted_at") or now())
-                        for l in self.leases.values()] or [0.0])
+            wait = max([length(l, True) for l in self.leases.values()] or [0.0])
             wait += sum(length(t) for t in ahead)
         elif need_gpu > 0:
             # One line for the GPU: whoever has it, then everybody ahead who
             # wants it.
-            wait = sum(length(l, l.get("granted_at") or now())
+            wait = sum(on_card(l, True)
                        for l in self.leases.values() if self.need_of(l)[1] > 0)
-            wait += sum(length(t) for t in ahead if self.need_of(t)[1] > 0)
-            wait /= float(max(1, self.capacity["gpu"]))
+            wait += sum(on_card(t) for t in ahead if self.need_of(t)[1] > 0)
         else:
             # Slot-seconds of work ahead, spread over the slots. A ticket in
             # the GPU line is not ahead of a CPU-only one: it is passed.
-            work = sum(length(l, l.get("granted_at") or now()) * self.need_of(l)[0]
+            work = sum(length(l, True) * self.need_of(l)[0]
                        for l in self.leases.values())
             work += sum(length(t) * self.need_of(t)[0] for t in ahead
                         if self.need_of(t)[1] == 0)
@@ -1941,7 +2029,7 @@ class Queue(object):
         need_cpu = self.need_of(ticket)[0]
         for other in later:
             other_cpu, other_gpu = self.need_of(other)
-            if other_gpu <= 0:
+            if other_gpu <= 0 or self.gpu_kind(other) == self.shut_out != "":
                 continue
             # Only the first windowed job behind this one is asked. If it
             # cannot take the window -- it wants more than are free (a
@@ -1955,6 +2043,135 @@ class Queue(object):
                 return False
             return other_cpu <= free_cpu < other_cpu + need_cpu
         return False
+
+    def gpu_room(self):
+        """How many windows the card takes just now: CAPACITY's, or more when
+        the memory for them is free this minute. Holds the lock.
+
+        A place more is worth having because a window is mostly not waiting for
+        the card: over 2,455 windowed runs in thirty days, three at once each
+        took about as long as they took alone. What the card runs out of is
+        memory, and how much of that is free depends on what else is open, so
+        it is asked and never assumed. Only ever more than capacity: a card
+        that reads full keeps the places its owner gave it.
+        """
+        base = self.capacity["gpu"]
+        most = self.capacity.get("gpu_max", base)
+        if base <= 0 or most <= base:
+            return base
+        free = free_video_memory()
+        if free is None:
+            return base
+        windows = [l for l in self.leases.values() if int(l.get("gpu") or 0) > 0]
+        loading = sum(1 for l in windows if now() - float(
+            l.get("granted_at") or 0.0) < GPU_SETTLE_SECONDS)
+        cost = float(self.capacity.get("gpu_window_mb", CAPACITY["gpu_window_mb"]))
+        room = int((free - GPU_RESERVE_MB) // cost) - loading
+        return max(base, min(most, len(windows) + room))
+
+    def gpu_turn(self, order):
+        """The kind of GPU job that goes next, or "" when only one kind is
+        waiting and nothing has to give way. Holds the lock.
+
+        The kind that has the card keeps it until none of that kind waits or
+        its turn is up. Then whichever kind is first in the queue's own order
+        goes, so a turn that is up runs on, at no cost, until the oldest job
+        waiting is of the other kind. That keeps what ageing promises: a job at
+        the front has at most the rest of one turn go ahead of it, and in the
+        next turn everything of its kind that is older is ahead of it anyway.
+
+        A card being emptied for a measurement stays promised to it. Turning
+        back because a shorter window arrived would pay for the drain twice.
+        """
+        waiting = [t for t in order if self.gpu_kind(t)
+                   and not any(key in self.held_mutex
+                               for key in t.get("mutexes", []))]
+        kinds = set(self.gpu_kind(t) for t in waiting)
+        turn = self.turn
+        if len(kinds) < 2:
+            if kinds == {"whole"} and turn["kind"] != "whole":
+                self.turn = {"kind": "whole", "since": None}
+            return ""
+        limit = WHOLE_TURN_SECONDS if turn["kind"] == "whole" else SHARED_TURN_SECONDS
+        up = turn["since"] is not None and now() - turn["since"] > limit
+        if not turn["kind"] or up:
+            first = self.gpu_kind(waiting[0])
+            if first != turn["kind"]:
+                self.turn = {"kind": first, "since": None}
+        return self.turn["kind"]
+
+    def grant_solo(self):
+        """Give the card to the next loaded job that asked for it to itself,
+        once nothing else is drawing. Holds the lock. Returns its id, or "".
+
+        This cannot deadlock. A job that is waiting here has stopped drawing,
+        which is what asking means (see ask_solo), so it is in nobody's way:
+        two loaded jobs, each on a shared place and each wanting the whole
+        card, wait for the windows that ARE drawing and then for each other in
+        turn. Nothing new starts meanwhile (see card_closed).
+        """
+        waiting = [l for l in self.leases.values() if l.get("solo") == "want"]
+        if not waiting:
+            return ""
+        if any(self.gpu_kind(l) and l.get("solo") != "want"
+               for l in self.leases.values()):
+            return ""
+        lease = min(waiting, key=lambda l: l["solo_at"])
+        waited = now() - lease["solo_at"]
+        lease["solo_waited"] = float(lease.get("solo_waited") or 0.0) + waited
+        if lease.get("progress_moved_at"):
+            lease["progress_moved_at"] += waited
+        lease["solo"], lease["solo_at"] = "have", now()
+        return lease["id"]
+
+    def card_closed(self, ticket):
+        """Whether no new GPU job may start because a loaded one has the card
+        to itself or is about to. Holds the lock.
+
+        One that would only load is still let in while ordinary windows are
+        finishing: the card is not free before they are done, and it can load
+        in that time.
+        """
+        solo = [l.get("solo") for l in self.leases.values()]
+        if "have" in solo:
+            return True
+        if "want" not in solo:
+            return False
+        return not (ticket.get("solo_ok") and any(
+            self.gpu_kind(l) == "shared" for l in self.leases.values()))
+
+    def fill_drain(self, order, free_cpu):
+        """Start short windows in places that stand empty while the card is
+        emptied for a measurement, where they end before it could start.
+        Holds the lock. Returns the ids granted.
+
+        The same bargain as can_backfill: only a job with an estimate, and a
+        running job with none counts as ending any second.
+        """
+        drawing = [l for l in self.leases.values() if self.gpu_kind(l)]
+        if any(l.get("solo") or self.gpu_kind(l) == "whole" for l in drawing):
+            return []
+        empty_in = max([15.0 if l.get("eta_s") is None
+                        else max(15.0, self.eta_now(l) - self.ran(l))
+                        for l in drawing] or [0.0])
+        free = self.places - len(drawing)
+        granted = []
+        for ticket in order:
+            if self.gpu_kind(ticket) != "shared" or ticket["id"] in self.leases:
+                continue
+            need_cpu, need_gpu = self.need_of(ticket)
+            eta = ticket.get("eta_s")
+            if (need_gpu > free or need_cpu > free_cpu or eta is None
+                    or float(eta) >= empty_in
+                    or any(key in self.held_mutex
+                           for key in ticket.get("mutexes", []))):
+                continue
+            ticket["backfilled"] = True
+            self.activate(ticket)
+            granted.append(ticket["id"])
+            free -= need_gpu
+            free_cpu -= need_cpu
+        return granted
 
     def head_start(self, reserved_min, reserved_smin, penalty, gpu_line=False):
         """When the reservations ahead could be met, and what is spare then.
@@ -1984,7 +2201,7 @@ class Queue(object):
                 continue
             eta = l.get("eta_s")
             left = None if eta is None else max(
-                15.0, float(eta) - (now() - float(l.get("granted_at") or now())))
+                15.0, float(eta) - self.ran(l))
             rel.append((15.0 if left is None else left, left is not None,
                         self.need_of(l)[0]))
         rel.sort()
@@ -2041,20 +2258,20 @@ class Queue(object):
                 and float(eta) < shadow)
 
     def grant_pass(self):
+        granted = [i for i in [self.grant_solo()] if i]
         used_cpu = sum(self.need_of(l)[0] for l in self.leases.values())
         used_gpu = sum(self.need_of(l)[1] for l in self.leases.values())
         # Capacity we cannot use because somebody outside the queue is using
         # it. Never let this drive availability negative.
         penalty = self.stray_penalty()
         free_cpu = max(0, self.capacity["cpu"] - used_cpu - penalty)
-        free_gpu = max(0, self.capacity["gpu"] - used_gpu)
+        free_gpu = max(0, self.places - used_gpu)
         # What is free before the penalty and before anything is held back
         # for a ticket further up, which is only for saying why a ticket is
         # waiting: see waiting_on.
         raw_cpu = self.capacity["cpu"] - used_cpu
-        raw_gpu = self.capacity["gpu"] - used_gpu
+        raw_gpu = self.places - used_gpu
 
-        granted = []
         reserved_mutexes = set()
         reserved_cpu = 0
         reserved_gpu = 0
@@ -2064,8 +2281,18 @@ class Queue(object):
         draining = False       # an exclusive job is collecting the box
         avail_cpu = free_cpu   # free_cpu before anything was held back
         order = self.order()
+        turn = self.gpu_turn(order)
+        self.shut_out = {"whole": "shared", "shared": "whole"}.get(turn, "")
         for index, ticket in enumerate(order):
             need_cpu, need_gpu = self.need_of(ticket)
+            kind = self.gpu_kind(ticket)
+            if kind and (kind == self.shut_out or self.card_closed(ticket)):
+                # Not its turn, so it is not in line for a slot either and
+                # reserves nothing.
+                self.charge(ticket, "gpu")
+                ticket["blocked_on"] = self.explain(
+                    ticket, "turn" if kind == self.shut_out else "solo")
+                continue
             mutexes = list(ticket.get("mutexes", []))
             blocked_mutex = any(
                 key in self.held_mutex or key in reserved_mutexes for key in mutexes
@@ -2120,7 +2347,8 @@ class Queue(object):
                 # Windows first, as in gpu_hold: a CPU-only job does not
                 # take the slot a windowed job behind it could use.
                 first = next((o for o in order[index + 1:]
-                              if self.need_of(o)[1] > 0), None)
+                              if self.need_of(o)[1] > 0
+                              and self.gpu_kind(o) != (self.shut_out or None)), None)
                 held = (need_gpu == 0 and first is not None
                         and not self.is_aged(ticket)
                         and self.gpu_hold(ticket, [first], avail_cpu, free_gpu,
@@ -2180,7 +2408,7 @@ class Queue(object):
                 gpu_alone = (not blocked_mutex and need_cpu <= free_cpu
                              and need_gpu > free_gpu)
                 behind_gpu = (need_gpu > 0
-                              and reserved_gpu + need_gpu > self.capacity["gpu"])
+                              and reserved_gpu + need_gpu > self.places)
                 if ticket.get("exclusive"):
                     # Nothing backfills into a drain: the box is emptying so
                     # that this one runs alone, and its estimate is the least
@@ -2197,6 +2425,8 @@ class Queue(object):
                 reserved_gpu += need_gpu
                 free_gpu = max(0, free_gpu - need_gpu)
                 reserved_mutexes.update(mutexes)
+        if self.shut_out == "shared" and not draining:
+            granted += self.fill_drain(order, free_cpu)
         return granted
 
     def stray_penalty(self):
@@ -2264,7 +2494,7 @@ class Queue(object):
                 continue
             eta = l.get("eta_s")
             eta = UNKNOWN_ETA if eta is None else float(eta)
-            remaining = max(15.0, eta - (now() - float(l.get("granted_at") or now())))
+            remaining = max(15.0, eta - self.ran(l))
             rel.append((remaining, self.need_of(l)[0]))
         rel.sort()
         freed = 0
@@ -2328,6 +2558,12 @@ class Queue(object):
         if reason == "backfilled":
             return ("backfilled: started early in a slot the job ahead is still collecting; "
                     "it will be done before that job can start")
+        if reason == "turn":
+            if self.gpu_kind(ticket) == "whole":
+                return "waiting for the GPU -- the windows that share it are having their turn"
+            return "waiting for the GPU -- the measurements that need it alone are having their turn"
+        if reason == "solo":
+            return "waiting for the GPU -- a loaded job is measuring on it alone"
         if reason == "gpu_hold":
             return "waiting for a slot kept for a windowed job, so the GPU is not idle"
         if reason == "outside":
@@ -2373,9 +2609,72 @@ class Queue(object):
         self.leases[ticket["id"]] = ticket
         for key in ticket.get("mutexes", []):
             self.held_mutex[key] = ticket["id"]
+        kind = self.gpu_kind(ticket)
+        if kind and not (ticket.get("backfilled") and kind != self.turn["kind"]):
+            if kind != self.turn["kind"] or self.turn["since"] is None:
+                self.turn = {"kind": kind, "since": now()}
+
+    def ask_solo(self, lease_id):
+        """A loaded job wants the card to itself. True once it has it, False
+        while it waits, None for a lease this daemon does not have.
+
+        The job must have stopped drawing before it asks, and stay stopped
+        until it is told: it gives nothing back while it waits, and the
+        measurement ahead of it is only alone because of that.
+        """
+        with self.lock:
+            lease = self.leases.get(lease_id)
+            if lease is None:
+                return None
+            if self.is_whole(lease) or lease.get("exclusive") \
+                    or not self.gpu_kind(lease) or lease.get("solo") == "have":
+                return True
+            if lease.get("solo") != "want":
+                lease["solo"], lease["solo_at"] = "want", now()
+                lease.pop("quiet_since", None)
+                self.stall_samples.pop(lease_id, None)
+                if self.grant_pass():
+                    self.changed.notify_all()
+                self.save_state()
+            return lease.get("solo") == "have"
+
+    def poll_solo(self, lease_id):
+        """ask_solo, blocking until it is granted or the poll ceiling hits."""
+        deadline = now() + WAIT_POLL_SECONDS
+        with self.lock:
+            while True:
+                got = self.ask_solo(lease_id)
+                if got or got is None or now() >= deadline or self.handing_over:
+                    return got
+                self.changed.wait(1.0)
+
+    def end_solo(self, lease_id):
+        """The job has measured: back to one shared place. False for a lease
+        this daemon does not have."""
+        with self.lock:
+            lease = self.leases.get(lease_id)
+            if lease is None:
+                return False
+            if lease.get("solo") == "have":
+                lease["solo_s"] = float(lease.get("solo_s") or 0.0) \
+                    + now() - lease["solo_at"]
+            lease["solo"] = ""
+            self.grant_pass()
+            self.save_state()
+            self.changed.notify_all()
+            return True
 
     def history_row(self, job, exit_code, verdict):
         granted = job.get("granted_at")
+        ran = self.ran(job) if granted else 0.0
+        solo_s = float(job.get("solo_s") or 0.0)
+        if job.get("solo") == "have":
+            solo_s += now() - job["solo_at"]
+        # Loaded and stopped, waiting for the card, is time queued.
+        stood = now() - granted - ran if granted else 0.0
+        waits = dict(job.get("waits") or {})
+        if stood > 0:
+            waits["solo"] = round(stood, 1)
         return {
             "id": job["id"],
             "tree": job.get("tree_id", ""),
@@ -2394,12 +2693,14 @@ class Queue(object):
             "engines": job.get("engines", 1),
             "exit": exit_code,
             "verdict": verdict,
-            "dur_s": round(now() - granted, 1) if granted else 0.0,
-            "queued_s": round((granted or now()) - job["enqueued_at"], 1),
+            "dur_s": round(ran, 1),
+            "queued_s": round((granted or now()) - job["enqueued_at"] + stood, 1),
+            # Of dur_s, the part it had the card to itself.
+            "solo_s": round(solo_s, 1) if job.get("solo_ok") else None,
             "eta_s": job.get("eta_s"),
             "size": job.get("size"),
             # Seconds queued, by what for: see waiting_on.
-            "waited_on": json.dumps(job["waits"]) if job.get("waits") else None,
+            "waited_on": json.dumps(waits) if waits else None,
             "observed_max_procs": job.get("observed_max_procs", 0),
             # The mean the estimates of later runs are stretched against.
             "load_avg": (round(job["load_sum"] / job["load_n"], 2)
@@ -2468,6 +2769,12 @@ class Queue(object):
             # the grant) should send this -- see try_shrink for the contract.
             smin = int(body.get("slots_min", 0) or 0)
             smin = slots_val if smin <= 0 else min(smin, slots_val)
+            gpu_val = min(max(0, int(body.get("gpu", 0))), self.capacity["gpu"])
+            # A job that will ask for the card to itself once it has loaded
+            # books it whole, for a daemon that knows no better, and says so
+            # with `solo`. Here that is one shared place. See ask_solo.
+            solo_ok = (bool(body.get("solo")) and not body.get("exclusive")
+                       and self.is_whole({"gpu": gpu_val}))
             ticket = {
                 "id": self.next_id("J"),
                 "project": str(body.get("project", "")),
@@ -2478,7 +2785,8 @@ class Queue(object):
                 "cmdline": str(body.get("cmdline", "")),
                 "slots": slots_val,
                 "slots_min": smin,
-                "gpu": min(max(0, int(body.get("gpu", 0))), self.capacity["gpu"]),
+                "gpu": 1 if solo_ok else gpu_val,
+                "solo_ok": solo_ok,
                 "exclusive": bool(body.get("exclusive", False)),
                 "engines": max(1, int(body.get("engines", 1))),
                 "mutexes": [str(m) for m in body.get("mutexes", []) if str(m)],
@@ -2706,7 +3014,7 @@ class Queue(object):
             "tree": job.get("tree_id", ""),
             "script": job.get("script", ""),
             "arg": job.get("arg", ""),
-            "elapsed_s": round(now() - started, 1) if started else None,
+            "elapsed_s": round(self.ran(job), 1) if started else None,
             "eta_s": job.get("eta_s"),
         }
 
@@ -2763,7 +3071,7 @@ class Queue(object):
             running = []
             for lease in sorted(self.leases.values(), key=lambda l: l.get("granted_at") or 0):
                 row = dict(lease)
-                row["elapsed_s"] = round(now() - lease["granted_at"], 1) if lease.get("granted_at") else 0
+                row["elapsed_s"] = round(self.ran(lease), 1) if lease.get("granted_at") else 0
                 # The estimate on the box as it is: see eta_now. `busy` says
                 # whether that is worth saying out loud.
                 eta = self.eta_now(lease)
@@ -2790,7 +3098,10 @@ class Queue(object):
                     "runtime": os.path.abspath(sys.argv[0]),
                     "pid": os.getpid(),
                 },
-                "capacity": dict(self.capacity),
+                # The size a client books against. `gpu_places` is what the
+                # card takes this minute, which can be more: see gpu_room.
+                "capacity": {"cpu": self.capacity["cpu"], "gpu": self.capacity["gpu"]},
+                "gpu_places": self.places,
                 "used": {"cpu": used_cpu, "gpu": used_gpu,
                          "stray_penalty": self.stray_penalty()},
                 "godot": {
@@ -2944,6 +3255,21 @@ def progress_reply(queue, body):
     return 200, {"progress": not_granted_flag(True)}
 
 
+def solo_reply(queue, body):
+    """(status, reply) for POST /solo: ask for the card to itself, or with
+    `done` give it back. A daemon older than this answers 404 too, and there
+    the job holds the whole card already: see `solo` in enqueue. So the two
+    404s say which they are."""
+    lease = str(body.get("lease", ""))
+    if body.get("done"):
+        got = False if queue.end_solo(lease) else None
+    else:
+        got = queue.poll_solo(lease)
+    if got is None:
+        return 404, {"error": "no such lease"}
+    return 200, {"solo": not_granted_flag(got)}
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "testq/1"
     queue = None
@@ -3039,6 +3365,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"released": ok})
         if path == "/progress":
             return self._send(*progress_reply(self.queue, body))
+        if path == "/solo":
+            return self._send(*solo_reply(self.queue, body))
         if path == "/cancel":
             what = self.queue.cancel(str(body.get("job", "")), str(body.get("why", "")))
             if what is None:
@@ -3241,11 +3569,12 @@ function render(s) {
     pips += '<div class="pip ' + (stray ? "stray" : on ? "on" : "") + '"></div>';
   }
   pips += '<div style="width:10px"></div>';
-  for (let i = 0; i < cap.gpu; i++)
+  const places = Math.max(s.gpu_places || cap.gpu, used.gpu);
+  for (let i = 0; i < places; i++)
     pips += '<div class="pip gpu ' + (i < used.gpu ? "on" : "") + '"></div>';
   $("pips").innerHTML = pips;
   $("capline").textContent = used.cpu + "/" + cap.cpu + " cpu, " + used.gpu + "/" +
-    cap.gpu + " gpu, " + s.godot.observed + " engine(s) on the box";
+    places + " gpu, " + s.godot.observed + " engine(s) on the box";
   $("stamp").textContent = "updated " + new Date().toLocaleTimeString();
 
   const idle = s.godot.idle || 0;
@@ -3275,6 +3604,12 @@ function render(s) {
   // count the job reports if it reports one, else the cpu its processes burn.
   function health(r) {
     const at = s.now + drift;
+    if (r.solo === "want") return "<span>loaded, waiting for the card to itself " +
+      dur(at - r.solo_at) + "</span>";
+    const alone = r.solo === "have" ? "<span class='tag'> &middot; alone on the card</span>" : "";
+    return working(r, at) + alone;
+  }
+  function working(r, at) {
     if (r.progress_moved_at) {
       const still = at - r.progress_moved_at;
       if (still < 120) return "<span class='ok'>working</span>";
@@ -3323,7 +3658,7 @@ function render(s) {
   else $("running").innerHTML = '<table><tr><th>Worktree</th><th>Job</th><th>Slots</th>' +
     '<th>Elapsed</th><th>State</th><th style="width:260px">Progress</th><th></th></tr>' +
     s.running.map(r => {
-      const el = (r.elapsed_s || 0) + drift;
+      const el = (r.elapsed_s || 0) + (r.solo === "want" ? 0 : drift);
       return "<tr><td class='mono'>" + who(r) + "</td><td>" + job(r) + "</td>" +
         "<td class='tag'>" + (r.exclusive ? "exclusive" : r.slots + " cpu" +
           (r.gpu ? " + gpu" : "")) +
@@ -3848,6 +4183,10 @@ def run_aside(r, at):
     """What `status` says after a running job's id: how far it has got, and
     whether it looks to be working. The page's State and Progress columns."""
     aside = []
+    if r.get("solo") == "want":
+        return "  loaded, waiting for the card to itself " + fmt_dur(at - r["solo_at"])
+    if r.get("solo") == "have":
+        aside.append("alone on the card")
     if r.get("busy"):
         aside.append("busy box, was ~%s" % fmt_dur(r.get("eta_s")))
     unit = (" " + r["progress_unit"]) if r.get("progress_unit") else ""
@@ -3880,7 +4219,8 @@ def cmd_status(args):
     if state["godot"].get("idle"):
         aside.append("%d idle, not counted" % state["godot"]["idle"])
     print("testq  %d/%d cpu  %d/%d gpu  %d engine(s) on the box%s"
-          % (used["cpu"], cap["cpu"], used["gpu"], cap["gpu"],
+          % (used["cpu"], cap["cpu"], used["gpu"],
+             max(state.get("gpu_places", cap["gpu"]), used["gpu"]),
              state["godot"]["observed"],
              "  (%s)" % ", ".join(aside) if aside else ""))
     for r in state["running"]:
@@ -3947,6 +4287,7 @@ def cmd_tray(args):
 # waiting_on's words, for `stats`.
 WAITED_ON = {
     "gpu": "the GPU, behind another window",
+    "solo": "the card to itself, loaded and ready to measure",
     "slots": "a slot, with every one of them taken",
     "outside": "engines running outside the queue",
     "ahead": "a free slot being held for a job ahead in the queue",
