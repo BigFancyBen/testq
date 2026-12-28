@@ -1263,8 +1263,8 @@ class Estimates(Box):
         # Oathkeep's `all`: three runs on one engine, then two on four.
         for seconds, slots in ((2400, 1), (2400, 1), (2400, 1), (650, 4), (610, 4)):
             self.ran("run_test.sh", "all", seconds, slots=slots)
-        self.assertEqual(self.eta("run_test.sh", "all", slots=4, slots_min=1), 600)
-        self.assertEqual(self.eta("run_test.sh", "all", slots=2), 1200)
+        self.assertEqual(self.eta("run_test.sh", "all", slots=4, slots_min=1), 610)
+        self.assertEqual(self.eta("run_test.sh", "all", slots=2), 1220)
 
     def test_a_rigid_job_is_still_the_plain_median(self):
         for seconds in (100, 120, 900):
@@ -1273,6 +1273,34 @@ class Estimates(Box):
 
     def eta(self, script, arg, **body):
         return self.q.estimate(script, arg, "t", body)
+
+    def test_one_run_of_its_own_beats_many_of_its_neighbours(self):
+        """Every worktree has a probe.gd, and they are different tools."""
+        for _ in range(5):
+            self.ran("godot.mjs", "probe.gd", 11, tree="other")
+        self.assertEqual(self.eta("godot.mjs", "probe.gd"), 11)
+        self.ran("godot.mjs", "probe.gd", 90)
+        self.assertEqual(self.eta("godot.mjs", "probe.gd"), 90)
+
+    def test_what_it_took_lately_beats_what_it_used_to(self):
+        for seconds in (10, 10, 10, 10, 10, 80, 95, 90):
+            self.ran("godot.mjs", "probe.gd", seconds)
+        self.assertEqual(self.eta("godot.mjs", "probe.gd"), 90)
+
+    def test_a_batch_learns_from_its_first(self):
+        for _ in range(3):
+            self.ran("godot.mjs", "probe.gd", 11)
+        first = self.job(script="godot.mjs", arg="probe.gd", tree="C:/w/a", winpid=100)
+        waits = self.job(script="godot.mjs", arg="probe.gd", tree="C:/w/a", winpid=200)
+        said = self.job(script="godot.mjs", arg="probe.gd", tree="C:/w/a", winpid=300, eta_s=20)
+        other = self.job(script="godot.mjs", arg="look.gd", tree="C:/w/a", winpid=400, eta_s=None)
+        before = other["eta_s"]
+        self.assertEqual(waits["eta_s"], 11)
+        self.clock += 90
+        self.q.release(first["id"], 0)
+        self.assertEqual(waits["eta_s"], 90)
+        self.assertEqual(said["eta_s"], 20)
+        self.assertEqual(other["eta_s"], before)
 
     def test_the_median_of_the_same_job(self):
         for seconds in (40, 50, 300):
@@ -1682,6 +1710,27 @@ class Turns(Card):
         self.assertTrue(self.running(self.shared("s2", eta=60)))
         self.assertFalse(self.running(self.shared("s3", eta=2000)))
         self.assertTrue(self.running(late))
+
+    def test_a_window_at_its_estimate_has_half_as_long_again(self):
+        self.shared("s1", eta=60, idle_ok=True)
+        self.run_for(62)
+        self.whole("w1", eta=40)
+        self.assertTrue(self.running(self.shared("s2", eta=25)))
+        self.assertFalse(self.running(self.shared("s3", eta=40)))
+
+    def test_windows_let_in_during_a_drain_do_not_make_it_longer(self):
+        """The one the drain waits for ends; the one let in beside it runs
+        late, and lets nobody else in."""
+        first = self.shared("s1", eta=100)
+        measure = self.whole("w1", eta=40)
+        late = self.shared("s2", eta=80)
+        self.assertTrue(self.running(late))
+        self.run_for(95)
+        self.end(first)
+        self.run_for(300)
+        self.assertFalse(self.running(self.shared("s3", eta=20)))
+        self.end(late)
+        self.assertTrue(self.running(measure))
 
     def test_a_measurement_stuck_on_a_mutex_shuts_nobody_out(self):
         holder = self.ask("h", gpu=0, mutexes=["m"])

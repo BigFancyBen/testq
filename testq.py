@@ -1480,9 +1480,9 @@ class Queue(object):
         worktree's first. None when nobody knows. Each row's own average
         where it has one, and the most it saw where it is older than that.
         """
-        for where, args in (
-            ("script=? AND arg=? AND tree=?", (script, arg, tree_id)),
-            ("script=? AND arg=?", (script, arg)),
+        for where, args, least in (
+            ("script=? AND arg=? AND tree=?", (script, arg, tree_id), 1),
+            ("script=? AND arg=?", (script, arg), 2),
         ):
             try:
                 with db() as conn:
@@ -1490,12 +1490,12 @@ class Queue(object):
                         "SELECT COALESCE(load_avg, observed_max_procs) AS load"
                         " FROM runs WHERE " + where +
                         " AND verdict='released' AND dur_s > 0"
-                        " ORDER BY finished DESC LIMIT 9", args
+                        " ORDER BY finished DESC LIMIT 3", args
                     ).fetchall()
             except Exception:
                 return None
             loads = sorted(float(r["load"]) for r in rows if r["load"])
-            if len(loads) >= 2:
+            if len(loads) >= least:
                 return loads[len(loads) // 2]
         return None
 
@@ -2146,8 +2146,11 @@ class Queue(object):
         Holds the lock. Returns the ids granted.
 
         The same bargain as can_backfill: only a job with an estimate, and a
-        running job with none counts as ending any second. One well past its
-        estimate does not: it is taken to need half as long again as it is late.
+        running job with none counts as ending any second. One past its
+        estimate does not: over 1,652 windowed runs the typical one needed
+        another 0.35 to 1.0 times what it had already run. The windows started
+        here are not asked, or one that ran late would let in the next and the
+        measurement would wait for a chain of them.
         """
         drawing = [l for l in self.leases.values() if self.gpu_kind(l)]
         if any(l.get("solo") or self.gpu_kind(l) == "whole" for l in drawing):
@@ -2155,10 +2158,11 @@ class Queue(object):
         def left(lease):
             if lease.get("eta_s") is None:
                 return 15.0
-            over = self.ran(lease) - self.eta_now(lease)
-            return max(15.0, -over, over / 2.0)
+            ran, eta = self.ran(lease), self.eta_now(lease)
+            return max(15.0, eta - ran if ran < eta else ran / 2.0)
 
-        empty_in = max([left(l) for l in drawing] or [0.0])
+        empty_in = max([left(l) for l in drawing
+                        if not l.get("backfilled")] or [0.0])
         free = self.places - len(drawing)
         granted = []
         for ticket in order:
@@ -2729,7 +2733,27 @@ class Queue(object):
             if self.held_mutex[key] == lease_id:
                 del self.held_mutex[key]
         self.append_history(self.history_row(lease, exit_code, verdict))
+        if verdict == "released":
+            self.learn(lease)
         return True
+
+    def learn(self, done):
+        """Estimate again what waits under the name of the job that just ended.
+        Holds the lock. An estimate made at the ask is as old as the wait, and
+        a batch of one tool is asked for in a minute and runs for an hour."""
+        for ticket in self.queue:
+            if ((ticket["script"], ticket["arg"]) != (done["script"], done["arg"])
+                    or ticket.get("eta_given")
+                    or ticket["script"].startswith("run_test")):
+                continue
+            eta = self.estimate(
+                ticket["script"], ticket["arg"], ticket["tree_id"],
+                {"project": ticket.get("project"), "size": ticket.get("size"),
+                 "slots": ticket.get("slots")})
+            if eta is not None:
+                ticket["eta_s"] = eta
+                ticket["eta_load"] = self.history_load(
+                    ticket["script"], ticket["arg"], ticket["tree_id"])
 
     # -- public operations -------------------------------------------------
 
@@ -2801,6 +2825,8 @@ class Queue(object):
                 "last_poll": now(),
                 "granted_at": None,
                 "eta_s": eta,
+                # Said by the job itself, so not to be learned over.
+                "eta_given": body.get("eta_s") is not None,
                 # The engines on the box when the runs `eta_s` came from were
                 # measured, for eta_now. None for an estimate that is not
                 # out of the history, which is taken as a quiet box.
@@ -2878,9 +2904,13 @@ class Queue(object):
         # median of what this exact job actually took is better than a constant
         # and it is already in the table.
         #
-        # Prefer this worktree's own history, because a branch mid-feature can
-        # be genuinely slower than its neighbours; fall back to every worktree
-        # so a fresh checkout still gets a number on its first run.
+        # Prefer this worktree's own history, even a single run: a branch
+        # mid-feature can be slower than its neighbours, and a label such as
+        # `probe.gd` is a different tool in each. Fall back to every worktree
+        # so a fresh checkout still gets a number on its first run. The last
+        # three runs and not more, because what is being worked on changes:
+        # over a day of one-off tools the median of nine was more than three
+        # times too short for 28% of them, and this for 13%.
         #
         # A flexible job's runs were granted different widths, so what is
         # compared is the WORK (seconds times the slots each run was granted),
@@ -2890,20 +2920,20 @@ class Queue(object):
         # try_shrink would weigh four times the work. A rigid job always gets
         # the width it asks for, so for it this is the plain median.
         want = max(1, min(int(body.get("slots", 1) or 1), self.capacity["cpu"]))
-        for where, args in (
-            ("script=? AND arg=? AND tree=?", (script, arg, tree_id)),
-            ("script=? AND arg=?", (script, arg)),
+        for where, args, least in (
+            ("script=? AND arg=? AND tree=?", (script, arg, tree_id), 1),
+            ("script=? AND arg=?", (script, arg), 2),
         ):
             try:
                 with db() as conn:
                     row = conn.execute(
                         "SELECT dur_s, slots FROM runs WHERE " + where +
                         " AND verdict='released' AND dur_s > 0"
-                        " ORDER BY finished DESC LIMIT 9", args
+                        " ORDER BY finished DESC LIMIT 3", args
                     ).fetchall()
             except Exception:
                 return None
-            if len(row) >= 2:
+            if len(row) >= least:
                 work = sorted(float(r["dur_s"]) * max(1, int(r["slots"] or 1)) for r in row)
                 return round(work[len(work) // 2] / want, 1)
         # Last, the script with any argument at all. Wrong by a lot for a
