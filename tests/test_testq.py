@@ -44,6 +44,7 @@ class Box(unittest.TestCase):
         self.killed = []
         self.table_works = True
         self.dead = set()
+        self.free_mb = None               # nobody can say: capacity's places
 
         def taskkill(pid):
             self.killed.append(pid)
@@ -57,6 +58,7 @@ class Box(unittest.TestCase):
             ("process_alive", lambda pid, ctime: pid not in self.dead),
             ("process_ctime", lambda pid: 1),
             ("taskkill", taskkill),
+            ("free_video_memory", lambda: self.free_mb),
             ("spawn_tray", lambda *a, **k: False),
             ("IS_WINDOWS", True),
         ):
@@ -1418,7 +1420,13 @@ class Capacity(unittest.TestCase):
 
     def test_a_machine_says_its_own(self):
         self.config('{"capacity": {"cpu": 6, "gpu": 1}}')
-        self.assertEqual(testq.load_capacity(), {"cpu": 6, "gpu": 1})
+        self.assertEqual(testq.load_capacity(),
+                         dict(testq.CAPACITY, cpu=6, gpu=1, gpu_max=1))
+
+    def test_a_number_of_windows_means_that_many_unless_it_says_more(self):
+        self.config('{"capacity": {"gpu": 2, "gpu_max": 4, "gpu_window_mb": 1200}}')
+        self.assertEqual(testq.load_capacity(), {"cpu": testq.CAPACITY["cpu"], "gpu": 2,
+                                                 "gpu_max": 4, "gpu_window_mb": 1200})
 
     def test_one_number_leaves_the_other(self):
         self.config('{"capacity": {"cpu": 6}}')
@@ -1553,6 +1561,311 @@ class GpuNotIdle(Box):
         self.q.release(leases[0]["id"], 0)
         self.assertTrue(self.running(short))
         self.assertFalse(self.running(shot))
+
+
+class Card(Box):
+    """Three windows, and jobs that need the card to themselves."""
+
+    GPUS = 3
+
+    def setUp(self):
+        super().setUp()
+        self.pid = 100
+
+    def ask(self, name, eta=60, **more):
+        self.pid += 1
+        return self.job(script=name, tree="C:/w/" + name, winpid=self.pid, eta_s=eta, **more)
+
+    def shared(self, name, eta=60, **more):
+        return self.ask(name, eta, **more)
+
+    def whole(self, name, eta=60, **more):
+        return self.ask(name, eta, gpu=99, **more)
+
+    def loads(self, name, eta=60, **more):
+        """A measurement that loads on a shared place first."""
+        return self.ask(name, eta, gpu=99, solo=1, **more)
+
+    def end(self, *tickets):
+        for ticket in tickets:
+            self.assertTrue(self.q.release(ticket["id"], 0), ticket["script"])
+
+    def up(self, *tickets):
+        return [t["script"] for t in tickets if self.running(t)]
+
+
+class Turns(Card):
+    def test_measurements_run_one_after_another_and_then_the_windows(self):
+        first = self.whole("w1")
+        line = [self.shared("s1"), self.whole("w2"), self.shared("s2"), self.whole("w3")]
+        self.run_for(700)                          # everything has aged: arrival order
+        self.q.turn = {"kind": "whole", "since": self.clock}
+        for ticket in (first, line[1]):
+            self.assertEqual(self.up(first, *line), [ticket["script"]])
+            self.end(ticket)
+        self.assertEqual(self.up(*line), ["w3"])
+        self.end(line[3])
+        self.assertEqual(self.up(*line), ["s1", "s2"])
+
+    def test_a_turn_that_is_up_gives_way_to_the_oldest(self):
+        first = self.whole("w1", eta=400)
+        window = self.shared("s1", eta=400)
+        second = self.whole("w2", eta=400)
+        self.run_for(testq.AGE_FLOOR_SECONDS + 300)
+        self.end(first)
+        self.assertEqual(self.up(window, second), ["s1"])
+
+    def test_and_runs_on_while_the_oldest_is_its_own_kind(self):
+        first = self.whole("w1", eta=400)
+        second = self.whole("w2", eta=400)
+        window = self.shared("s1", eta=400)
+        self.run_for(testq.AGE_FLOOR_SECONDS + 300)
+        self.end(first)
+        self.assertEqual(self.up(window, second), ["w2"])
+
+    def test_neither_kind_starves(self):
+        """A new job of each kind for every one that ends, for ninety minutes: the
+        longest wait stays near one turn past the ageing floor."""
+        live, waits = [], []
+        n = 0
+        for kind in ("whole", "shared", "shared", "shared") * 3:
+            n += 1
+            live.append(getattr(self, kind)("%s%d" % (kind, n), eta=50))
+        end = self.clock + 5400
+        while self.clock < end:
+            self.run_for(5)
+            for ticket in list(live):
+                if self.running(ticket) and self.clock - ticket["granted_at"] >= 50:
+                    waits.append((ticket["granted_at"] - ticket["enqueued_at"], ticket["script"]))
+                    self.end(ticket)
+                    live.remove(ticket)
+                    n += 1
+                    kind = "whole" if ticket["script"].startswith("whole") else "shared"
+                    live.append(getattr(self, kind)("%s%d" % (kind, n), eta=50))
+        for kind in ("whole", "shared"):
+            mine = [w for w, name in waits if name.startswith(kind)]
+            self.assertGreater(len(mine), 20, kind)
+            self.assertLess(max(mine), testq.AGE_FLOOR_SECONDS + testq.WHOLE_TURN_SECONDS
+                            + testq.SHARED_TURN_SECONDS, kind)
+
+    def test_a_card_being_emptied_stays_promised(self):
+        windows = [self.shared("s%d" % i, eta=100) for i in (1, 2, 3)]
+        measure = self.whole("w1", eta=50)
+        self.run_for(5)
+        self.end(windows[0])
+        late = self.shared("s4", eta=300)          # would outlast the drain
+        self.run_for(testq.SHARED_TURN_SECONDS + 5)
+        self.assertFalse(self.running(late))
+        self.end(windows[1], windows[2])
+        self.assertEqual(self.up(measure, late), ["w1"])
+
+    def test_a_short_window_uses_a_place_that_is_being_emptied(self):
+        long, short = self.shared("s1", eta=500), self.shared("s2", eta=20)
+        self.whole("w1", eta=10)
+        self.run_for(5)
+        self.end(short)
+        fits = self.shared("s3", eta=60)
+        blind = self.job(script="s4", winpid=900, tree="C:/w/s4")
+        self.assertTrue(self.running(fits))
+        self.assertTrue(fits["backfilled"])
+        self.assertFalse(self.running(blind))      # no estimate, no bargain
+        self.assertEqual(self.q.turn["kind"], "whole")
+        self.end(fits, long)
+        self.assertEqual(len(self.q.leases), 1)
+
+    def test_a_measurement_stuck_on_a_mutex_shuts_nobody_out(self):
+        holder = self.ask("h", gpu=0, mutexes=["m"])
+        self.whole("w1", mutexes=["m"])
+        self.assertTrue(self.running(holder))
+        self.assertEqual(self.up(self.shared("s1"), self.shared("s2")), [])
+        self.run_for(5)
+
+    def test_headless_work_is_in_neither_line(self):
+        self.whole("w1")
+        self.shared("s1")
+        self.whole("w2")
+        self.assertTrue(self.running(self.ask("h", gpu=0)))
+
+    def test_whose_turn_it_is_crosses_a_handover(self):
+        self.whole("w1")
+        blob = json.loads(json.dumps(self.q.export_state()))
+        after = testq.Queue(dict(testq.CAPACITY, gpu=3), inherited=blob)
+        self.assertEqual(after.turn, self.q.turn)
+        self.assertEqual(after.turn["kind"], "whole")
+
+
+class Solo(Card):
+    """A measurement holds the card only while it measures."""
+
+    def test_it_loads_beside_the_windows_and_measures_alone(self):
+        windows = [self.shared("s1"), self.shared("s2")]
+        measure = self.loads("m1")
+        self.assertTrue(self.running(measure))
+        self.assertIs(self.q.ask_solo(measure["id"]), False)
+        self.end(windows[0])
+        self.assertIs(self.q.ask_solo(measure["id"]), False)
+        self.end(windows[1])
+        self.assertIs(self.q.ask_solo(measure["id"]), True)
+
+    def test_two_loaded_jobs_that_both_want_the_card_do_not_lock_up(self):
+        first, second = self.loads("m1"), self.loads("m2")
+        self.assertIs(self.q.ask_solo(first["id"]), False)    # m2 is still loading
+        self.run_for(5)
+        self.assertIs(self.q.ask_solo(second["id"]), False)
+        self.assertIs(self.q.ask_solo(first["id"]), True)     # the one that asked first
+        self.assertIs(self.q.ask_solo(second["id"]), False)
+        self.assertTrue(self.q.end_solo(first["id"]))
+        self.assertIs(self.q.ask_solo(second["id"]), False)   # m1 may be drawing again
+        self.end(first)
+        self.assertIs(self.q.ask_solo(second["id"]), True)
+
+    def test_two_that_measure_in_turns_do_not_lock_up_either(self):
+        first, second = self.loads("m1"), self.loads("m2")
+        for ticket in (first, second):
+            self.q.ask_solo(ticket["id"])
+        for _ in range(3):
+            self.q.end_solo(first["id"])
+            self.run_for(5)
+            self.assertIs(self.q.ask_solo(first["id"]), False)
+            self.assertIs(self.q.ask_solo(second["id"]), True)
+            self.q.end_solo(second["id"])
+            self.run_for(5)
+            self.assertIs(self.q.ask_solo(second["id"]), False)
+            self.assertIs(self.q.ask_solo(first["id"]), True)
+
+    def test_nothing_new_draws_while_one_measures_or_is_about_to(self):
+        measure = self.loads("m1")
+        self.assertIs(self.q.ask_solo(measure["id"]), True)
+        window, other = self.shared("s1"), self.loads("m2")
+        whole = self.whole("w1")
+        self.run_for(300)
+        self.assertEqual(self.up(window, other, whole), [])
+        self.assertTrue(self.running(self.ask("h", gpu=0)))
+        self.end(measure)
+        self.run_for(5)
+        self.assertNotEqual(self.up(window, other, whole), [])
+
+    def test_the_next_one_loads_while_the_windows_finish(self):
+        window = self.shared("s1", eta=300)
+        first = self.loads("m1")
+        self.q.ask_solo(first["id"])
+        second = self.loads("m2")
+        self.assertTrue(self.running(second))
+        self.end(window)
+        self.q.ask_solo(second["id"])
+        self.assertIs(self.q.ask_solo(first["id"]), True)
+        self.assertFalse(self.running(self.loads("m3")))
+
+    def test_a_job_that_dies_measuring_or_waiting_is_not_waited_for(self):
+        first, second, third = self.loads("m1"), self.loads("m2"), self.loads("m3")
+        for ticket in (first, second, third):
+            self.q.ask_solo(ticket["id"])
+        self.assertIs(self.q.ask_solo(first["id"]), True)
+        self.dead.update((first["winpid"], second["winpid"]))
+        self.run_for(5)
+        self.assertIs(self.q.ask_solo(third["id"]), True)
+
+    def test_the_wait_is_queueing_and_not_the_run(self):
+        window = self.shared("s1", eta=300)
+        measure = self.loads("m1")
+        self.run_for(20)
+        self.q.ask_solo(measure["id"])
+        self.run_for(100)
+        self.assertAlmostEqual(self.q.snapshot()["running"][1]["elapsed_s"], 20, delta=1)
+        self.end(window)
+        self.run_for(30)
+        self.end(measure)
+        row = self.q.history[-1]
+        self.assertAlmostEqual(row["dur_s"], 50, delta=1)
+        self.assertAlmostEqual(row["queued_s"], 100, delta=1)
+        self.assertAlmostEqual(row["solo_s"], 30, delta=1)
+        self.assertAlmostEqual(json.loads(row["waited_on"])["solo"], 100, delta=1)
+
+    def test_nor_is_it_a_hang(self):
+        """Stopped is what it is meant to be: no cpu, and nothing counted."""
+        window = self.shared("s1", eta=5000, idle_ok=True, max_s=9000)
+        measure = self.loads("m1", eta=30, max_s=200)
+        self.q.progress(measure["id"], 1, 10)
+        self.shared("s2"), self.whole("w1")
+        self.q.ask_solo(measure["id"])
+        self.run_for(4000)
+        self.assertEqual(self.up(window, measure), ["s1", "m1"])
+        self.end(window)
+        self.assertIs(self.q.ask_solo(measure["id"]), True)
+        self.run_for(300)
+        self.assertEqual(self.verdict(measure), "overran")
+
+    def test_a_job_that_booked_the_card_already_has_it(self):
+        whole = self.whole("w1")
+        self.assertIs(self.q.ask_solo(whole["id"]), True)
+        self.assertTrue(self.q.end_solo(whole["id"]))
+        self.assertFalse(self.running(self.shared("s1")))
+
+    def test_one_place_is_the_whole_card_on_a_small_one(self):
+        self.q = testq.Queue(dict(testq.CAPACITY, gpu=1, gpu_max=1))
+        measure = self.loads("m1")
+        self.assertFalse(measure["solo_ok"])
+        self.assertIs(self.q.ask_solo(measure["id"]), True)
+
+    def test_a_loaded_job_crosses_a_handover_still_waiting(self):
+        window, measure = self.shared("s1"), self.loads("m1")
+        self.q.ask_solo(measure["id"])
+        blob = json.loads(json.dumps(self.q.export_state()))
+        self.q = testq.Queue(dict(testq.CAPACITY, gpu=3), inherited=blob)
+        self.assertIs(self.q.ask_solo(measure["id"]), False)
+        self.end(window)
+        self.assertIs(self.q.ask_solo(measure["id"]), True)
+
+    def test_what_goes_over_the_wire(self):
+        self.assertEqual(testq.solo_reply(self.q, {"lease": "J99"})[0], 404)
+        self.assertEqual(testq.solo_reply(self.q, {"lease": "J99", "done": 1})[0], 404)
+        measure = self.loads("m1")
+        self.assertEqual(testq.solo_reply(self.q, {"lease": measure["id"]}), (200, {"solo": 1}))
+        self.assertEqual(testq.solo_reply(self.q, {"lease": measure["id"], "done": 1}),
+                         (200, {"solo": 0}))
+
+
+class Places(Card):
+    """Windows past capacity, by the memory that is free for them."""
+
+    def test_nobody_can_say_and_a_full_card_are_capacity(self):
+        for free in (None, 0, 2000):
+            self.free_mb = free
+            self.q.refresh_observed(force=True)
+            self.assertEqual(self.q.places, 3, free)
+
+    def test_memory_for_more_is_more_up_to_the_most(self):
+        for free, places in ((testq.GPU_RESERVE_MB + 4 * 1600, 4), (99999, 5)):
+            self.free_mb = free
+            self.q.refresh_observed(force=True)
+            self.assertEqual(self.q.places, places)
+
+    def test_a_window_still_loading_has_not_taken_its_memory_yet(self):
+        self.free_mb = testq.GPU_RESERVE_MB + 4 * 1600
+        self.run_for(5)
+        jobs = [self.shared("s%d" % i, eta=500) for i in range(6)]
+        self.run_for(20)
+        self.assertEqual(len(self.up(*jobs)), 4)    # not five on an old reading
+        self.free_mb = testq.GPU_RESERVE_MB         # they have it now
+        self.run_for(testq.GPU_SETTLE_SECONDS + 5)
+        self.assertEqual(len(self.up(*jobs)), 4)
+
+    def test_a_measurement_still_has_the_card_to_itself(self):
+        self.free_mb = 99999
+        self.run_for(5)
+        window = self.shared("s1", eta=30)
+        measure = self.whole("w1", eta=10)
+        self.assertFalse(self.running(measure))
+        self.end(window)
+        self.assertTrue(self.running(measure))
+        self.assertFalse(self.running(self.shared("s2")))
+
+    def test_clients_are_told_the_capacity_and_not_the_moment(self):
+        self.free_mb = 99999
+        self.q.refresh_observed(force=True)
+        state = self.q.snapshot()
+        self.assertEqual(state["capacity"], {"cpu": 8, "gpu": 3})
+        self.assertEqual(state["gpu_places"], 5)
 
 
 class Backfill(Box):

@@ -180,13 +180,14 @@ work and never exits then holds the GPU until somebody notices. With
 slot back, kills everything it started, and exits 124. The daemon enforces the
 same number as a backstop (see "A run that hangs is killed" below).
 
-Five optional fields say things only the job knows:
+Six optional fields say things only the job knows:
 
 | Field (Node / wire) | Meaning |
 |---|---|
 | `size` / `size` | How much work this is, in whatever the job counts in — seconds to record, scenarios to shoot. The estimate is fitted to it. |
 | `maxSeconds` / `max_s` | The longest this may run once it starts. |
 | `idleOk` / `idle_ok` | A window that is meant to sit there. It will not be taken for a hang; `maxSeconds` still applies. |
+| `solo` / `solo` | With the whole card booked in `gpu`: it loads on a shared place and asks for the card to itself when it is ready to measure. See "A measurement that loads first". |
 | `slotsMin` / `slots_min` | The narrowest a job can run on, for one whose engine count follows the width it is granted. See "Flexible width". |
 | `stallSeconds` / `stall_s` | For a job that reports progress: how long its count may stand still before it is taken for hung. Default 900. |
 
@@ -205,6 +206,44 @@ somebody waiting is a hang, and a count that moves is never killed as one
 keep reporting. The client sends at most one report in ten seconds and
 always the last one, so it is fine to call on every unit of work. `total` is
 `0` when nobody knows it.
+
+### A measurement that loads first
+
+A run that quotes a frame time needs the card to itself, and booking the whole
+card for it holds everybody else out while the engine loads its scene: 5 to
+20 s of a 35 to 80 s run, on the CPU, with the card at about 18%. So it can
+book the card whole, say `solo`, load beside other windows, and ask for the
+card when it is ready:
+
+```js
+const slot = await acquire({ script: 'perf.mjs', gpu: 99, solo: true, maxSeconds: 300 });
+const card = soloBridge(slot);
+const engine = spawn(GODOT, args, { env: { ...process.env, ...card.env } });
+// ...when it has exited:
+if (!card.asked()) fail('it measured beside other windows');
+await slot.release(code);
+```
+
+The engine signals through files in `TESTQ_SOLO_DIR`, numbered from 1 for each
+time it measures: it writes `want-1` once it has loaded, waits for `go-1`
+(`1`: the card is yours; `0`: nobody could arrange it), and writes `done-1`
+when it has measured. Then `want-2`, for another. `alive` is touched every few
+seconds, so an engine whose harness was killed can stop waiting. Files, because
+a line on Godot's stdout can sit in its buffer for minutes. A harness that
+draws nothing through an engine calls `slot.solo()` and `slot.soloDone()`
+itself. In bash: `--gpu "$(testq_box_gpus)" --solo`, then
+`testq_solo_bridge`, or `testq_solo` and `testq_solo_done`.
+
+**The engine must draw nothing from `want` to `go`.** Blocking its main thread
+does that. It is the whole of why two loaded jobs, each on a shared place and
+each wanting the card, cannot lock each other out: one that is waiting is in
+nobody's way, so the daemon waits only for the windows that are drawing, and
+then gives the card to the waiting ones in the order they asked. No new window
+starts meanwhile. The wait is charged as queueing: not to `maxSeconds`, not to
+the estimate, and a stopped engine is not taken for a hung one.
+
+A daemon from before this reads the booking as the whole card, and the client
+takes its 404 for a yes. So a job may send `solo` whatever daemon is running.
 
 **Bash** — vendor `clients/testq.sh` the same way and source it:
 
@@ -236,6 +275,7 @@ are the reference for what to send:
 | `POST /acquire` | the job (above) | a ticket, and `granted` or where it is queued |
 | `POST /wait` | `ticket` | long-polls up to 25 s: granted, or still queued |
 | `POST /progress` | `lease`, `done`, `total`, `unit` | `{"progress": 1}`; 404 for a lease it does not have |
+| `POST /solo` | `lease`, or `lease` and `done` | long-polls up to 25 s: `{"solo": 1}` once the job has the card to itself, else `0`; `done` gives it back |
 | `POST /release` | `lease`, `exit_code` | `{"released": …}` |
 | `GET /state` | — | everything the page shows |
 
@@ -401,6 +441,7 @@ after it.
 |---|---|
 | 1 | everything up to October 2026 (no version field: the daemon reads it as 0) |
 | 2 | progress (`testq_progress`, `slot.progress()`) and `--stall` / `stallSeconds`; 2026-10-21 |
+| 3 | `solo`: `soloBridge()` / `testq_solo_bridge`, `slot.solo()` / `testq_solo`; 2026-12-27 |
 
 Check it with `python testq.py status` while the project's suite runs: the job
 should be a `RUN` line, and there should be no `OUT` line for its worktree.
@@ -565,7 +606,10 @@ this was sized for says how big it is:
 ```
 
 `cpu` is the number of slots and `gpu` the number of windows the card takes at
-once; either may be left out, and `gpu` may be `0`. It is read when a daemon
+once; either may be left out, and `gpu` may be `0`. `gpu_max` is how many
+windows free video memory may raise that to and `gpu_window_mb` what one window
+costs (5 and 1600 when nothing is said; a file that says `gpu` and not
+`gpu_max` means that number and no more). It is read when a daemon
 starts, so apply a change with `python testq.py start --restart`, which
 interrupts nothing. Clients need no change: they read the capacity from
 `/state`. A number that makes no sense is ignored, with a line in
@@ -811,6 +855,45 @@ it. Prognosticator's live captures (`capture-warehouse.mjs`, `runLiveEngine`)
 record against a wall-clock beat feed and book one: a second window can cost
 them recorder frame rate, which they report and assemble at, not correctness.
 
+**The card takes turns.** A measurement needs the card empty, so taking
+measurements and windows alternately empties it over and over. On 2026-12-27,
+with sixty jobs waiting, one engine had the card to itself for 31 minutes of 45
+and all three places were in use for 2.5. Everything in that queue had aged, and
+aged means arrival order, which alternates. So the kind that has the card keeps
+it until none of that kind waits, or for `WHOLE_TURN_SECONDS` (300) or
+`SHARED_TURN_SECONDS` (120); after that the queue's own order decides again, so
+a turn runs on at no cost while the oldest job waiting is of its kind. Nothing
+starves by it: a job that has aged to the front has at most the rest of one turn
+go ahead of it. While the card empties for a measurement, a window whose
+estimate ends before that measurement could start is let into the place
+standing empty (`backfilled` on the page), and a measurement that loads first
+does its loading there.
+
+**More windows when the memory is there.** `CAPACITY["gpu"]` is three and stays
+three with a card that is full of other things. When there is video memory free
+for more, up to `gpu_max` windows run, counting what the driver reports free now,
+less a reserve and less a window for each one granted in the last 45 s, which
+has not allocated its own yet. Over thirty days and 2,455 windowed runs, a window
+took about as long with two beside it as alone, so what the card runs out of
+first is memory. `/state` goes on reporting `capacity.gpu`, which is what a
+measurement books against; `gpu_places` is what the card takes this minute.
+
+**What those two did, on one night's jobs.** `tools/replay.py` puts recorded
+jobs through a version of the scheduler on a fake clock, so two versions are
+compared on the same work (what it cannot say is at the top of the file). The
+614 jobs, 83 of them on the GPU, that joined the queue from 20:00 to 21:10 on
+2026-12-27:
+
+| | GPU jobs an hour | mean wait | worst wait | one engine alone |
+|---|---|---|---|---|
+| before | 76.8 | 13.7 min | 28.6 min | 36.7 min |
+| turns | 83.0 | 9.4 min | 23.5 min | 36.7 min |
+| turns, places by memory | 86.9 | 7.4 min | 22.6 min | 36.7 min |
+| the same, measurements loading first (40% of each run) | 101.1 | 5.1 min | 15.7 min | 22.0 min |
+
+The last row is what there is to gain by moving measurements to `solo`, not what
+a new daemon does on its own.
+
 **Leader election is the port bind**, with `SO_EXCLUSIVEADDRUSE` set before
 bind. There is no lock file to go stale, and a second daemon exits quietly.
 
@@ -969,7 +1052,7 @@ again after a lost reply gets its own ticket back.
 
     python -m unittest discover tests
 
-A hundred and eighty-nine tests, standard library only, a few seconds. They start no
+Two hundred and thirty-five tests, standard library only, under a minute. They start no
 daemon, engine or process: the queue is driven through `Queue.tick()` on a fake
 clock against a dictionary shaped like the process table, so a test can
 describe a hung Godot in one line and watch what the daemon does about it over
