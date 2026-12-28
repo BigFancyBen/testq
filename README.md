@@ -553,8 +553,14 @@ GROUP BY d ORDER BY d;
 The medians here are also what the queue schedules with: shortest-job-first
 needs an estimate, and for anything with no `weights-*.json` entry — `run_mp`,
 clips, screenshots, captures, or any worktree that has not yet run the full
-suite — the estimate is the median of that job's own recent history, preferring
-this worktree's runs and falling back to every worktree's.
+suite — the estimate is the median of that job's last three runs in this
+worktree, one being enough, or else of the last three anywhere. It is made
+again for every waiting job of the same name when one of them finishes. Both
+rules came from a day of one-off tools: seven of `probe.gd` were asked for in a
+minute, waited an hour, and were scheduled as eleven seconds each on the word
+of another worktree's `probe.gd` while the first of them took ninety. More than
+a quarter of that day's GPU jobs had an estimate over three times too short,
+and with these rules an eighth. A job that sends its own `eta_s` keeps it.
 
 That key — script and arg — is wrong for any job whose arg is not what decides
 how long it takes. `capture-warehouse.mjs warehouse` is 48 s recording thirty
