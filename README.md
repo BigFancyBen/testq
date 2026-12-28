@@ -1038,7 +1038,9 @@ terminal: ids are the ones `status` now prints, and `--tree` takes every
 stopped by id only, one at a time, on purpose.
 
 **A job identical to one already queued from the same worktree is not queued
-twice.** Same `tree_id`, script and arg while the first is still *queued* (a
+twice.** Same `tree_id`, script and arg, and the same `cmdline` where both sent
+one (the Node client does: an arg is a label, and one tool run with seven sets
+of flags is seven jobs), while the first is still *queued* (a
 copy that is running does not count: that is how a suite is run again after an
 edit). A client that sends `"dedupe": 1` is answered `{"duplicate": 1,
 "existing": ID, "position": N, ...}` with no `ticket`, and both clients print
@@ -1052,7 +1054,7 @@ again after a lost reply gets its own ticket back.
 
     python -m unittest discover tests
 
-Two hundred and thirty-five tests, standard library only, under a minute. They start no
+Two hundred and thirty-eight tests, standard library only, under a minute. They start no
 daemon, engine or process: the queue is driven through `Queue.tick()` on a fake
 clock against a dictionary shaped like the process table, so a test can
 describe a hung Godot in one line and watch what the daemon does about it over

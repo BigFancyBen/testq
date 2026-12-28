@@ -2146,14 +2146,19 @@ class Queue(object):
         Holds the lock. Returns the ids granted.
 
         The same bargain as can_backfill: only a job with an estimate, and a
-        running job with none counts as ending any second.
+        running job with none counts as ending any second. One well past its
+        estimate does not: it is taken to need half as long again as it is late.
         """
         drawing = [l for l in self.leases.values() if self.gpu_kind(l)]
         if any(l.get("solo") or self.gpu_kind(l) == "whole" for l in drawing):
             return []
-        empty_in = max([15.0 if l.get("eta_s") is None
-                        else max(15.0, self.eta_now(l) - self.ran(l))
-                        for l in drawing] or [0.0])
+        def left(lease):
+            if lease.get("eta_s") is None:
+                return 15.0
+            over = self.ran(lease) - self.eta_now(lease)
+            return max(15.0, -over, over / 2.0)
+
+        empty_in = max([left(l) for l in drawing] or [0.0])
         free = self.places - len(drawing)
         granted = []
         for ticket in order:
@@ -2738,7 +2743,7 @@ class Queue(object):
             # predecessor that is already gone, and so that it is parked in
             # time to be picked up below.
             self.reap()
-            twin = self.queued_twin(tree_id, script, arg)
+            twin = self.queued_twin(tree_id, script, arg, str(body.get("cmdline", "")))
             if twin is not None:
                 winpid = int(body.get("winpid", 0) or 0)
                 if winpid and winpid == twin.get("winpid"):
@@ -2837,13 +2842,16 @@ class Queue(object):
             self.changed.notify_all()
             return ticket
 
-    def queued_twin(self, tree_id, script, arg):
+    def queued_twin(self, tree_id, script, arg, cmdline=""):
         """The ticket already queued for this very job from this worktree, or
         None. Holds the lock. Queued only: a copy of it running is not in the
         way of asking for another, which is how a suite is run again after an
-        edit."""
+        edit. Where both say their command line it has to match too: an arg is
+        a label, and one tool run with seven sets of flags has seven jobs."""
         key = (tree_id, script, arg)
-        return next((t for t in self.queue if self.park_key(t) == key), None)
+        return next((t for t in self.queue if self.park_key(t) == key
+                     and (not cmdline or not t.get("cmdline")
+                          or t["cmdline"] == cmdline)), None)
 
     def estimate(self, script, arg, tree_id, body):
         project = str(body.get("project", ""))
